@@ -1,15 +1,10 @@
-# Mac Bastion (`mac-bastion`) — Workspace Instructions
+# Mac Bastion (`mac-bastion`) — Product Engineering Workspace
 
 - **Axiloom Board:** `Mac Bastion` (`mac-bastion`, `proj_xqgisz7wvigfq23tcoa52pgrhi`), bound via local `.axiloom.json` (gitignored).
-- **Lead Role Profile:** `sysadmin (ap-role-sysadmin)` supervised under `archon-sanctuary` (see `LAUNCH.md` for launch runbook).
+- **Lead Role Profile:** `tech-lead (ap-role-tech-lead)` running on **Neon (`gemini-4-neon-xhigh`, `effort: xhigh`)** supervised under `archon-sanctuary`.
 - **Orientation:** Run `axiloom guide --with-status`, `axiloom validate --strict`, and `archon-sanctuary guide` at session start.
-- **Sibling Repo:** `/Users/alexis/src/local-sysadmin` (`mac-firewall`, `apps/netfilter`, `host-watch`, `mac-security`, `mac-keyvault`).
-- **CRITICAL SAFETY RULE:** NEVER test, restart, or mutate VPN/TUN tunnels (`utun*`, `sing-box`, `multi-tun`, `vless-tun`) on this primary Mac (`m1max`). All live tunnel tests MUST run on `work-mac` over SSH after stopping all Claude/Codex sessions on `work-mac`.
 
-## Work-Mac Remote Host
-
-- **SSH:** `ssh work-mac`; alias defined in `~/.ssh/config`. Hostname: `work-mac`; user: `work-user`; key: `~/.ssh/work-mac_ed25519`; current LAN DHCP IP / SSH `HostName`: `192.168.1.23`.
-- **DHCP shift fallback:** If `192.168.1.23` times out, scan `192.168.1.0/24` for open TCP port 22. Authenticate to candidates as `work-user` with `~/.ssh/work-mac_ed25519`, preserving known-host verification, and confirm `hostname` is `work-mac`. Update only the `work-mac` stanza's `HostName` in `~/.ssh/config` to the verified address, then reconnect with `ssh work-mac`.
-- **Remote checkout:** `/Users/work-user/src/relux-works/mac-infra` is the Mac Bastion repository (`relux-works/mac-infra`, branch `main`).
-- **Anti-sleep:** Persistent user LaunchAgent `~/Library/LaunchAgents/works.relux.caffeinate.plist`, label `works.relux.caffeinate`, runs `/usr/bin/caffeinate -dimsu` with `RunAtLoad=true` and `KeepAlive=true`. It loads in the user's GUI login session; verify remotely with `launchctl list works.relux.caffeinate` and `pgrep -fl caffeinate`.
-- **Mandatory tunnel safety:** Stop all Claude/Codex sessions on `work-mac` before starting, stopping, testing, or otherwise changing tunnels or routing there. Verify each process's exact PID, birth time, and working directory before stopping it. Live tunnel operations remain forbidden on the primary Mac (`m1max`).
+## Product Scope vs. Host Sysadmin Boundary
+- **Strictly Product Engineering:** This repository owns the code, specs, conformance vectors, and tests for the **Mac Bastion** software suite (`mac-firewall`, `apps/netfilter`, `mac-keyvault`, `mac-keyvault-kek`, `mac-security`, `mac-safari-session`, `mac-chrome-session`, `mac-browser-site`, `mac-policy-journal`).
+- **Not Host Sysadmin:** Live operational administration of `m1max` and `work-mac`, SSH/tmux management on `work-mac`, live firewall rule deployment, live `tun-wave` VPN operation, and VM runner hosting belong to **`sysadmin-lead`** in `/Users/alexis/src/local-sysadmin` (on the **`Host Sysadmin & Fleet Ops` (`sysadmin`)** Axiloom board), NOT to `mac-bastion-lead`.
+- **Offload Heavy Tests:** Offload `go test -race ./...` suites to `work-mac` over SSH (`rsync` + `ssh work-mac ...`) so `m1max` stays unloaded.
