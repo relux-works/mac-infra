@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `163`
-- **Published Nodes:** `13` (`13` support edges)
+- **Board Sequence (`board_seq`):** `165`
+- **Published Nodes:** `14` (`14` support edges)
 
 ## Table of Contents
 
@@ -22,6 +22,7 @@
   - [`CONF-003` — CONF-003: Host Health Watchdog & Exec-Degraded Flag Conformance Suite](./specs/CONF-003.md) (`accepted`)
   - [`CONF-004` — CONF-004: Read-Only Security Posture, Baselines & Drift Conformance Suite](./specs/CONF-004.md) (`accepted`)
   - [`CONF-005` — CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite](./specs/CONF-005.md) (`accepted`)
+  - [`CONF-006` — CONF-006: Diagnostics, Profiling, Cleanup Planning & Policy Journal Conformance Suite](./specs/CONF-006.md) (`accepted`)
 
 ---
 
@@ -626,6 +627,7 @@ This specification defines the clean-room contract for hardware-backed P-256 key
 
 - **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_pixlcbqxt3mzfxgpee4kaea2ey`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-006`
 
 # SPEC-006: Operational Diagnostics, Profiling, and Workspace Hygiene
 
@@ -917,6 +919,26 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
 - **Positive Suites:** `TestErrorContractRegistryComplete`, `TestValidateRecordPerKind`, `TestRunRecordRoundTrip`, `TestSignerServeGoldenWire`, `TestSignerServePinsGenerationAcrossRotate`, `TestSSHAgentOpenSSHGolden`, `TestRunSSHAgentLifecycle`, `TestConfirmDialogGrantsOnlyExplicitButton`, `TestUnwrapAnswersTheBoundCaller`, `TestCertificateUnwrapConformance`, `TestWrapOpensWithTheKeyAndBindsTheHeader`.
 - **Negative & Refusal Suites:** `TestRecordInvariantsCoverEveryField`, `TestForgedStoredRecordRefusedEverywhere`, `TestParseSignatureStrictness`, `TestStartRefusesForeignContractAndSurfacesStartupErrors`, `TestStartRefusesUnpinnedOrMismatchedGeneration`, `TestStartRefusesHelloBoundToAnotherIdentity`, `TestClientFailsClosedOnUndeclaredErrorCode`, `TestClientRefusesMalformedEnvelopeBeforeReadingOK`, `TestClientRefusesDuplicateMembers`, `TestClientRefusesResultNotBoundToRequestOrHello`, `TestEnclaveInitRefusesWrongPresenceAndNeverFallsBack`, `TestEnclaveSignBindsTheAuthorizedRecord`, `TestSSHAgentClosedProtocol`, `TestSSHAgentWithholdsSignatureWhenAuditFails`, `TestUnwrapRefusesOtherOrInjectableCallers`, `TestPeerRevalidationBeforeAnswer`, `TestCertificateRebindNeverConverts`, `TestUnwrapAnswersNothingWhenTheAuditSyncFails`, `TestAuditChainDetectsEdits`, `TestRefusedAnswersAreCleared`, `TestPreflightSocketBudgetAndSideEffects`.
 - **Explicit Bounds:** Live login-Keychain / Secure Enclave / Touch ID integration tests require an attended GUI session (`MAC_KEYVAULT_SKIP_KEYCHAIN=1` skips them over headless SSH due to `errSecInteractionNotAllowed -25308`).
+
+---
+
+### CONF-006: Diagnostics, Profiling, Cleanup Planning & Policy Journal Conformance Suite
+
+- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_hah44nkvnf4devna5vwelneq44`)
+- **Grounded On:** `SPEC-006`
+
+# CONF-006: Diagnostics, Profiling, Cleanup Planning & Policy Journal Conformance Suite
+
+- **Governing Specification:** `SPEC-006` (`MB-OPS-001`..`MB-OPS-006`)
+- **Runner Tool:** `TOOL-008` (`go vet ./... && go test -race -count=1 ./internal/loadprofile ./internal/videoprofile ./internal/diskprofile ./cmd/mac-disk-profile ./internal/cleanup ./cmd/mac-cleanup ./internal/policyjournal ./cmd/mac-policy-journal` executed under a non-`/private` directory on Secondary Verification Host)
+- **Vector & Suite Paths:**
+  - `internal/loadprofile/{capture_test,process_test}.go`
+  - `internal/videoprofile/profile_test.go`
+  - `cmd/mac-disk-profile/main_test.go`, `internal/diskprofile/scan_test.go`
+  - `cmd/mac-cleanup/main_test.go`, `internal/cleanup/{policy_test,plan_test,planner_test}.go`
+  - `cmd/mac-policy-journal/main_test.go`, `internal/policyjournal/{journal_test,darwin_test,source_test}.go`
+- **Positive Suites:** `TestDefaultCaptureCommandsAreAbsoluteAndReadOnly`, `TestParsePS`, `TestTopByCPUAndRSS`, `TestSummarizeGroupsFindsHotCompositorAndDockerProcesses`, `TestRunReadOnlyCommandsDoNotMutateScannedFiles`, `TestScanDedupesHardLinksByDeviceAndInode`, `TestBuildTargetPlanFindsGeneratedAndReviewOnlyCandidates`, `TestBuildPlanIsDeterministicForFixtures`, `TestVnodeWriteAndReplacement`, `TestPrivateJournalAdmission`, `TestInputOperationVocabulary`.
+- **Negative & Refusal Suites:** `TestDefaultCaptureCommandsAreAbsoluteReadOnlyAndIncludeLogsOnlyWhenRequested`, `TestScanSkipsSymlinksWithoutFollowingTargets`, `TestRunHasNoCleanDeletionCommand`, `TestRunTargetRefusesDangerousRootAndDoesNotWriteJSON`, `TestRunPermissionsOpenReturnsNotImplemented`, `TestBuildTargetPlanMarksSymlinkGeneratedCandidateReviewOnly`, `TestEventOnlyIsNotReadIsolation`, `TestJournalNameForms`, `TestJournalSeparatedFromPolicyInputs`, `TestRunStopsWhenJournalDirIsHome`.
 
 ---
 

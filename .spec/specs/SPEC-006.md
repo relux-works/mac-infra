@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_pixlcbqxt3mzfxgpee4kaea2ey`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-006](./CONF-006.md)
 
 # SPEC-006: Operational Diagnostics, Profiling, and Workspace Hygiene
 

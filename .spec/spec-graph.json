@@ -3,18 +3,18 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 163,
+  "board_seq": 165,
   "stats": {
-    "total_nodes": 13,
+    "total_nodes": 14,
     "by_type": {
       "axiom": 1,
-      "conformance": 5,
+      "conformance": 6,
       "spec": 7
     },
     "by_state": {
-      "accepted": 13
+      "accepted": 14
     },
-    "support_edges": 13
+    "support_edges": 14
   },
   "nodes": [
     {
@@ -172,6 +172,18 @@
       "rev_id": "rev_6yymcy2k2ozy4yvn4lgzn6wody",
       "depth": 2,
       "file": "specs/CONF-005.md"
+    },
+    {
+      "key": "CONF-006",
+      "entity_id": "ent_l5ieq4f6uj3cu2b5kdvikqxodm",
+      "type": "conformance",
+      "title": "CONF-006: Diagnostics, Profiling, Cleanup Planning \u0026 Policy Journal Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_hah44nkvnf4devna5vwelneq44",
+      "depth": 2,
+      "file": "specs/CONF-006.md"
     }
   ],
   "edges": [
@@ -238,6 +250,11 @@
     {
       "source": "SPEC-005",
       "target": "CONF-005",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-006",
+      "target": "CONF-006",
       "kind": "supports"
     }
   ]
