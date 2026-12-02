@@ -3,8 +3,8 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `make spec-sync` or `axiloom spec sync --commit`.
 
 - **Project:** `Mac Bastion` (`proj_xqgisz7wvigfq23tcoa52pgrhi`)
-- **Board Sequence (`board_seq`):** `124`
-- **Published Nodes:** `8` (`6` epistemic edges)
+- **Board Sequence (`board_seq`):** `126`
+- **Published Nodes:** `8` (`5` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -13,7 +13,7 @@
 |---|---|---|---|---|---|
 | [AXIOM-001](./specs/AXIOM-001.md) | `axiom` | `accepted` | `supported` | r2 (`rev_4vlrxot3svt7osggznnibrhk7q`) | AXIOM-001: Workstation safety, custody and honest operational evidence |
 | [SPEC-001](./specs/SPEC-001.md) | `spec` | `accepted` | `supported` | r2 (`rev_7q56l62qqjtft5oi45z6v4blvi`) | SPEC-001: Declarative application firewall and shadow observation |
-| [SPEC-002](./specs/SPEC-002.md) | `spec` | `accepted` | `unsupported` | r1 (`rev_tgxph5kncbx55vozhwrg626qru`) | Netfilter identity, protected enforcement and incident journal |
+| [SPEC-002](./specs/SPEC-002.md) | `spec` | `accepted` | `supported` | r2 (`rev_dfcrmp5fwp3ye2ga72yjg4gkeu`) | SPEC-002: Netfilter identity, protected enforcement and incident journal |
 | [SPEC-003](./specs/SPEC-003.md) | `spec` | `accepted` | `unsupported` | r1 (`rev_gb6yknsmo7cgbxhjfnmrjtfkgq`) | Host health watchdog and heavy-lane admission |
 | [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `unsupported` | r1 (`rev_nc6guusfqfekrmarvfl7n4xhoa`) | Read-only security posture, baselines and coverage-aware drift |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `unsupported` | r1 (`rev_ttywcpg75r5mdblm3zjmf2pfte`) | Hardware-backed key custody, SSH signer and KEK boundary |

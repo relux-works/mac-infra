@@ -3,7 +3,7 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 124,
+  "board_seq": 126,
   "stats": {
     "total_nodes": 8,
     "by_type": {
@@ -13,7 +13,7 @@
     "by_state": {
       "accepted": 8
     },
-    "support_edges": 6
+    "support_edges": 5
   },
   "nodes": [
     {
@@ -44,12 +44,12 @@
       "key": "SPEC-002",
       "entity_id": "ent_wedcpipnk3t37oo4ptuign2mwi",
       "type": "spec",
-      "title": "Netfilter identity, protected enforcement and incident journal",
+      "title": "SPEC-002: Netfilter identity, protected enforcement and incident journal",
       "state": "accepted",
-      "support_state": "unsupported",
-      "rev_no": 1,
-      "rev_id": "rev_tgxph5kncbx55vozhwrg626qru",
-      "depth": 1,
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_dfcrmp5fwp3ye2ga72yjg4gkeu",
+      "depth": 0,
       "file": "specs/SPEC-002.md"
     },
     {
@@ -109,16 +109,11 @@
       "support_state": "unsupported",
       "rev_no": 1,
       "rev_id": "rev_kyabn4q6s6rpelxfzdgzxwjwoy",
-      "depth": 2,
+      "depth": 1,
       "file": "specs/SPEC-007.md"
     }
   ],
   "edges": [
-    {
-      "source": "AXIOM-001",
-      "target": "SPEC-002",
-      "kind": "supports"
-    },
     {
       "source": "AXIOM-001",
       "target": "SPEC-003",
