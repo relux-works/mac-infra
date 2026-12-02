@@ -1,6 +1,7 @@
-<!-- axiloom-spec-sync: key=SPEC-006 type=spec state=accepted rev_no=2 rev_id=rev_szf3lqhtg27bqlfbn6jresz5ru -->
+<!-- axiloom-spec-sync: key=SPEC-006 type=spec state=accepted rev_no=3 rev_id=rev_pixlcbqxt3mzfxgpee4kaea2ey -->
 
-> **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_szf3lqhtg27bqlfbn6jresz5ru`)
+> **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_pixlcbqxt3mzfxgpee4kaea2ey`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 
 # SPEC-006: Operational Diagnostics, Profiling, and Workspace Hygiene
 

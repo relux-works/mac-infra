@@ -3,8 +3,8 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `make spec-sync` or `axiloom spec sync --commit`.
 
 - **Project:** `Mac Bastion` (`proj_xqgisz7wvigfq23tcoa52pgrhi`)
-- **Board Sequence (`board_seq`):** `148`
-- **Published Nodes:** `8` (`5` epistemic edges)
+- **Board Sequence (`board_seq`):** `150`
+- **Published Nodes:** `8` (`6` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -17,5 +17,5 @@
 | [SPEC-003](./specs/SPEC-003.md) | `spec` | `accepted` | `supported` | r3 (`rev_y4th3keu4gi6acspxlfjeadmu4`) | SPEC-003: Host health watchdog and heavy-lane admission |
 | [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r3 (`rev_l5iy4lqv46ngvwidxgeddkalrm`) | SPEC-004: Read-only security posture, baselines and coverage-aware drift |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r3 (`rev_qk6mny4rva46k55owyofnnyrme`) | SPEC-005: Hardware-backed key custody, signer contract 1, SSH agent bridge and KEK boundary |
-| [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `unsupported` | r2 (`rev_szf3lqhtg27bqlfbn6jresz5ru`) | SPEC-006: Operational diagnostics, profiling and workspace hygiene |
+| [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r3 (`rev_pixlcbqxt3mzfxgpee4kaea2ey`) | SPEC-006: Operational diagnostics, profiling and workspace hygiene |
 | [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `unsupported` | r2 (`rev_5hjzaghapqcrvcktvl4ckssuum`) | SPEC-007: Retained netfilter digest wire contract and aggregate-only rendering |

@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `148`
-- **Published Nodes:** `8` (`5` support edges)
+- **Board Sequence (`board_seq`):** `150`
+- **Published Nodes:** `8` (`6` support edges)
 
 ## Table of Contents
 
@@ -24,7 +24,7 @@
 ### AXIOM-001: Workstation safety, custody and honest operational evidence
 
 - **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
-- **Supports:** `SPEC-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`, `SPEC-005`
+- **Supports:** `SPEC-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`, `SPEC-005`, `SPEC-006`
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 
@@ -613,7 +613,8 @@ This specification defines the clean-room contract for hardware-backed P-256 key
 
 ### SPEC-006: Operational diagnostics, profiling and workspace hygiene
 
-- **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_szf3lqhtg27bqlfbn6jresz5ru`)
+- **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_pixlcbqxt3mzfxgpee4kaea2ey`)
+- **Grounded On:** `AXIOM-001`
 
 # SPEC-006: Operational Diagnostics, Profiling, and Workspace Hygiene
 
