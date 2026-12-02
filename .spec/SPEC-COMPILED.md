@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `152`
-- **Published Nodes:** `8` (`8` support edges)
+- **Board Sequence (`board_seq`):** `155`
+- **Published Nodes:** `9` (`9` support edges)
 
 ## Table of Contents
 
@@ -16,6 +16,8 @@
   - [`SPEC-005` — SPEC-005: Hardware-backed key custody, signer contract 1, SSH agent bridge and KEK boundary](./specs/SPEC-005.md) (`accepted`)
   - [`SPEC-006` — SPEC-006: Operational diagnostics, profiling and workspace hygiene](./specs/SPEC-006.md) (`accepted`)
   - [`SPEC-007` — SPEC-007: Retained netfilter digest wire contract and aggregate-only rendering](./specs/SPEC-007.md) (`accepted`)
+- **7. Executable Conformance Suites**
+  - [`CONF-001` — CONF-001: Declarative Firewall & Shadow Watch Conformance Suite](./specs/CONF-001.md) (`accepted`)
 
 ---
 
@@ -66,7 +68,7 @@ All specifications grounded on `AXIOM-001` MUST reference sibling or external in
 
 - **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_wztuvqlwxv3o4pl7npjjoxjvcy`)
 - **Grounded On:** `AXIOM-001`
-- **Supports:** `SPEC-007`
+- **Supports:** `CONF-001`, `SPEC-007`
 
 # SPEC-001: Declarative Application Firewall and Shadow Observation
 
@@ -818,6 +820,26 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
 | Wire & Legacy Stability | `TestNetfilterDigestAdditiveLegacyProjection`, `TestNetfilterDigestLiteralEventWitnesses` (12 cases), `TestNetfilterRowsWindow`, `TestNetfilterRowsGrouping`, `TestNetfilterRowsCategories` | `TestNetfilterDigestRefusals`, `TestWatchNetfilterDigestReadOnlyAndRefusal`, `TestNetfilterRowsWireMembers` (16 negative/wire-control cases in fixture corpus) | `-race`, `go vet` |
 | Coverage & Eviction Precedence | `TestNetfilterCoverageSourceAndTail`, `TestNetfilterCoveragePrecedence`, `TestNetfilterCoverageLegacyUnion`, `TestNetfilterCoverageCompactedCounters`, `TestNetfilterDigestLiteralCoverageWitnesses` (4 cases) | `TestNetfilterDigestLoadedCoverageBound`, `TestNetfilterDigestCoverageEvictionBoundary`, `TestNetfilterCoverageFiniteRecipes` | `-race`, `go vet` |
 | Alarms & Availability | `TestNetfilterAlarmsWindowAndShape`, `TestNetfilterAlarmsCompactedHistory`, `TestNetfilterDigestLiteralJournalWitness`, `TestNetfilterDigestLiteralAvailabilityAndJournalWitnesses` (8 cases) | `TestNetfilterAlarmsMissingAndTamperedHistory`, `TestNetfilterAlarmsClosedRefusals`, `TestNetfilterDigestAvailabilityNeighbors` | `-race`, `go vet` |
+
+---
+
+## 7. Executable Conformance Suites
+
+### CONF-001: Declarative Firewall & Shadow Watch Conformance Suite
+
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_gcnmdbao7npxmmsdhz5ktteomu`)
+- **Grounded On:** `SPEC-001`
+
+# CONF-001: Declarative Firewall & Shadow Watch Conformance Suite
+
+- **Governing Specification:** `SPEC-001` (`MB-FW-001`..`MB-FW-006`)
+- **Runner Tool:** `TOOL-001` (`go vet ./... && MAC_KEYVAULT_SKIP_KEYCHAIN=1 go test -race -count=1 ./cmd/mac-firewall ./internal/security/firewall ./internal/security/firewallwatch ./internal/maccore` on Secondary Verification Host)
+- **Vector & Fixture Paths:**
+  - `internal/security/firewall/testdata/listapps-host-261017.txt`
+  - `internal/security/firewallwatch/testdata/{LABEL_POLICY.md,alf-log-shapes.md,fixtures-v1.jsonl,fixtures-v2-heldout.jsonl,fixtures-v3-pool.jsonl,fixtures-v4-netfilter-heldout.jsonl,nettop.csv,state-before-coverage-kinds.json}`
+- **Positive Suites:** `TestApplyThenIdempotent`, `TestSeedConfigRoundTrip`, `TestEnforceOn`, `TestStatusParsesRealLsofOutput`, `TestTrustedFirewallStoreWrites`, `TestFirewallEnforcementOnlyWhenManaged`, `TestSplit`, `TestJournal`, `TestRepair`.
+- **Negative & Refusal Suites:** `TestApplyRequiresExplicitFlag`, `TestGroupWritableConfigRefused`, `TestMidApplyFailureRollsBack`, `TestReadbackMismatchRollsBack`, `TestRollbackFailureReportsDrift`, `TestBeforeMutationFailureRefuses`, `TestPlanRefusesMissingAndSymlinkPaths`, `TestAllowedAppReverifiedAfterApply`, `TestFirewallApplyFailsClosedWithoutAudit`, `TestFirewallBusyRefusesInsteadOfQueueing`, `TestClock`, `TestRefusal`, `TestWriteFailed`, `TestShutdown`, `TestHealthSamplesPrivacy`, `TestUTF8Boundary`.
+- **Explicit Bounds:** Live PF/ALF mutation on Interactive Primary Workstation is forbidden (`AXIOM-001`); real local LLM embedding test (`TestWatchRealModel`) is opt-in (`MAC_FIREWALL_REAL_MODEL=1`).
 
 ---
 

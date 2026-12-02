@@ -3,17 +3,18 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 152,
+  "board_seq": 155,
   "stats": {
-    "total_nodes": 8,
+    "total_nodes": 9,
     "by_type": {
       "axiom": 1,
+      "conformance": 1,
       "spec": 7
     },
     "by_state": {
-      "accepted": 8
+      "accepted": 9
     },
-    "support_edges": 8
+    "support_edges": 9
   },
   "nodes": [
     {
@@ -111,6 +112,18 @@
       "rev_id": "rev_uq6p3hrrncefau2cv6qrsyy7oq",
       "depth": 2,
       "file": "specs/SPEC-007.md"
+    },
+    {
+      "key": "CONF-001",
+      "entity_id": "ent_vwmd2ykjmmxwxgc4m77c2m7eme",
+      "type": "conformance",
+      "title": "CONF-001: Declarative Firewall \u0026 Shadow Watch Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_gcnmdbao7npxmmsdhz5ktteomu",
+      "depth": 2,
+      "file": "specs/CONF-001.md"
     }
   ],
   "edges": [
@@ -142,6 +155,11 @@
     {
       "source": "AXIOM-001",
       "target": "SPEC-006",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-001",
+      "target": "CONF-001",
       "kind": "supports"
     },
     {
