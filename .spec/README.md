@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `make spec-sync` or `axiloom spec sync --commit`.
 
 - **Project:** `Mac Bastion` (`proj_xqgisz7wvigfq23tcoa52pgrhi`)
-- **Board Sequence (`board_seq`):** `167`
+- **Board Sequence (`board_seq`):** `244`
 - **Published Nodes:** `15` (`15` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
