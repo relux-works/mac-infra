@@ -2,7 +2,7 @@
 
 > **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_qu3274pxnvwkfz4tcbiwbss5qa`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
-> **Supports:** [SPEC-007](./SPEC-007.md)
+> **Supports:** [CONF-002](./CONF-002.md), [SPEC-007](./SPEC-007.md)
 
 # SPEC-002: Netfilter Identity, Protected Enforcement, and Incident Journal
 

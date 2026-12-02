@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `155`
-- **Published Nodes:** `9` (`9` support edges)
+- **Board Sequence (`board_seq`):** `157`
+- **Published Nodes:** `10` (`10` support edges)
 
 ## Table of Contents
 
@@ -18,6 +18,7 @@
   - [`SPEC-007` — SPEC-007: Retained netfilter digest wire contract and aggregate-only rendering](./specs/SPEC-007.md) (`accepted`)
 - **7. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Declarative Firewall & Shadow Watch Conformance Suite](./specs/CONF-001.md) (`accepted`)
+  - [`CONF-002` — CONF-002: Netfilter Identity, Protect-List & Incident Journal Conformance Suite](./specs/CONF-002.md) (`accepted`)
 
 ---
 
@@ -174,7 +175,7 @@ This specification defines the normative clean-room contract for declarative mac
 
 - **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_qu3274pxnvwkfz4tcbiwbss5qa`)
 - **Grounded On:** `AXIOM-001`
-- **Supports:** `SPEC-007`
+- **Supports:** `CONF-002`, `SPEC-007`
 
 # SPEC-002: Netfilter Identity, Protected Enforcement, and Incident Journal
 
@@ -840,6 +841,27 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
 - **Positive Suites:** `TestApplyThenIdempotent`, `TestSeedConfigRoundTrip`, `TestEnforceOn`, `TestStatusParsesRealLsofOutput`, `TestTrustedFirewallStoreWrites`, `TestFirewallEnforcementOnlyWhenManaged`, `TestSplit`, `TestJournal`, `TestRepair`.
 - **Negative & Refusal Suites:** `TestApplyRequiresExplicitFlag`, `TestGroupWritableConfigRefused`, `TestMidApplyFailureRollsBack`, `TestReadbackMismatchRollsBack`, `TestRollbackFailureReportsDrift`, `TestBeforeMutationFailureRefuses`, `TestPlanRefusesMissingAndSymlinkPaths`, `TestAllowedAppReverifiedAfterApply`, `TestFirewallApplyFailsClosedWithoutAudit`, `TestFirewallBusyRefusesInsteadOfQueueing`, `TestClock`, `TestRefusal`, `TestWriteFailed`, `TestShutdown`, `TestHealthSamplesPrivacy`, `TestUTF8Boundary`.
 - **Explicit Bounds:** Live PF/ALF mutation on Interactive Primary Workstation is forbidden (`AXIOM-001`); real local LLM embedding test (`TestWatchRealModel`) is opt-in (`MAC_FIREWALL_REAL_MODEL=1`).
+
+---
+
+### CONF-002: Netfilter Identity, Protect-List & Incident Journal Conformance Suite
+
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_eagivdp6d3f3x7h6ikhfo2vuty`)
+- **Grounded On:** `SPEC-002`
+
+# CONF-002: Netfilter Identity, Protect-List & Incident Journal Conformance Suite
+
+- **Governing Specification:** `SPEC-002` (`MB-NF-001`..`MB-NF-007`)
+- **Runner Tool:** `TOOL-002` (`go vet ./... && go test -race -count=1 ./internal/security/netfilterctl ./internal/security/journal ./internal/security/firewallwatch ./cmd/mac-firewall` + `swift test --package-path apps/netfilter --scratch-path /tmp/netfilter-build` on Secondary Verification Host)
+- **Vector & Suite Paths:**
+  - `apps/netfilter/Tests/NetFilterIdentityTests/{AppIdentityTests,EnforcementTests,ProtectListFileTests}.swift`
+  - `internal/security/netfilterctl/ctl_test.go`
+  - `internal/security/journal/{journal_test,readonly_test}.go`
+  - `internal/security/firewallwatch/{netfilter_test,reconcile_test,netfilter_corpus_test}.go`
+  - `cmd/mac-firewall/netfilter_test.go`
+- **Positive Suites:** `ownAuditTokenResolves`, `pidFallbackResolvesSignedPlatformBinary`, `protectListDecoding`, `protectListMatching`, `killDropsWatchedFlows`, `blocksExpireAndAreBounded`, `TestRingBounded`, `TestConcurrentAppends`, `TestKillJournalsAndReports`, `TestBlockAndUnblock`, `TestReported`, `TestReconcileAction`.
+- **Negative & Refusal Suites:** `unsignedAndUnreadablePaths`, `goneOrReusedPidsAreUnresolved`, `noProtectListMeansNoEnforcement`, `protectedFlowsAreNeverKilled`, `fileTrustCases`, `TestProtectListFileTrust`, `TestRefusedProtectListNeverExecutes`, `TestNoKillWithoutJournal`, `TestTamperDetected`, `TestReplacedRecordBreaksChain`, `TestReadExistingUnsafePaths`, `TestReadExistingMalformed`, `TestReadExistingChainBeforeSelection`.
+- **Explicit Bounds:** Live System Extension activation and third-party VPN coexistence require attended owner authorization and are outside automated unit gates.
 
 ---
 

@@ -3,18 +3,18 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 155,
+  "board_seq": 157,
   "stats": {
-    "total_nodes": 9,
+    "total_nodes": 10,
     "by_type": {
       "axiom": 1,
-      "conformance": 1,
+      "conformance": 2,
       "spec": 7
     },
     "by_state": {
-      "accepted": 9
+      "accepted": 10
     },
-    "support_edges": 9
+    "support_edges": 10
   },
   "nodes": [
     {
@@ -124,6 +124,18 @@
       "rev_id": "rev_gcnmdbao7npxmmsdhz5ktteomu",
       "depth": 2,
       "file": "specs/CONF-001.md"
+    },
+    {
+      "key": "CONF-002",
+      "entity_id": "ent_6oy2obzomc6mvsvnfki5tip25y",
+      "type": "conformance",
+      "title": "CONF-002: Netfilter Identity, Protect-List \u0026 Incident Journal Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_eagivdp6d3f3x7h6ikhfo2vuty",
+      "depth": 2,
+      "file": "specs/CONF-002.md"
     }
   ],
   "edges": [
@@ -165,6 +177,11 @@
     {
       "source": "SPEC-001",
       "target": "SPEC-007",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-002",
+      "target": "CONF-002",
       "kind": "supports"
     },
     {

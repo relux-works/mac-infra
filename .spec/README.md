@@ -3,8 +3,8 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `make spec-sync` or `axiloom spec sync --commit`.
 
 - **Project:** `Mac Bastion` (`proj_xqgisz7wvigfq23tcoa52pgrhi`)
-- **Board Sequence (`board_seq`):** `155`
-- **Published Nodes:** `9` (`9` epistemic edges)
+- **Board Sequence (`board_seq`):** `157`
+- **Published Nodes:** `10` (`10` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -20,3 +20,4 @@
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r3 (`rev_pixlcbqxt3mzfxgpee4kaea2ey`) | SPEC-006: Operational diagnostics, profiling and workspace hygiene |
 | [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r3 (`rev_uq6p3hrrncefau2cv6qrsyy7oq`) | SPEC-007: Retained netfilter digest wire contract and aggregate-only rendering |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_gcnmdbao7npxmmsdhz5ktteomu`) | CONF-001: Declarative Firewall & Shadow Watch Conformance Suite |
+| [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_eagivdp6d3f3x7h6ikhfo2vuty`) | CONF-002: Netfilter Identity, Protect-List & Incident Journal Conformance Suite |
