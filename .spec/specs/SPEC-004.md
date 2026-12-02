@@ -1,6 +1,7 @@
-<!-- axiloom-spec-sync: key=SPEC-004 type=spec state=accepted rev_no=2 rev_id=rev_2bixakqbcnos52gyeuoktghvoy -->
+<!-- axiloom-spec-sync: key=SPEC-004 type=spec state=accepted rev_no=3 rev_id=rev_l5iy4lqv46ngvwidxgeddkalrm -->
 
-> **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_2bixakqbcnos52gyeuoktghvoy`)
+> **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_l5iy4lqv46ngvwidxgeddkalrm`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 
 # SPEC-004: Read-Only Security Posture, Baselines, and Coverage-Aware Drift
 

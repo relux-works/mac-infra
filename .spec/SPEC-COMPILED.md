@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `144`
-- **Published Nodes:** `8` (`3` support edges)
+- **Board Sequence (`board_seq`):** `146`
+- **Published Nodes:** `8` (`4` support edges)
 
 ## Table of Contents
 
@@ -24,7 +24,7 @@
 ### AXIOM-001: Workstation safety, custody and honest operational evidence
 
 - **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
-- **Supports:** `SPEC-001`, `SPEC-002`, `SPEC-003`
+- **Supports:** `SPEC-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 
@@ -391,7 +391,8 @@ This specification defines the clean-room contract for the host health watchdog 
 
 ### SPEC-004: Read-only security posture, baselines and coverage-aware drift
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_2bixakqbcnos52gyeuoktghvoy`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_l5iy4lqv46ngvwidxgeddkalrm`)
+- **Grounded On:** `AXIOM-001`
 
 # SPEC-004: Read-Only Security Posture, Baselines, and Coverage-Aware Drift
 
