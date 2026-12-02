@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_wztuvqlwxv3o4pl7npjjoxjvcy`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [SPEC-007](./SPEC-007.md)
 
 # SPEC-001: Declarative Application Firewall and Shadow Observation
 

@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `150`
-- **Published Nodes:** `8` (`6` support edges)
+- **Board Sequence (`board_seq`):** `152`
+- **Published Nodes:** `8` (`8` support edges)
 
 ## Table of Contents
 
@@ -66,6 +66,7 @@ All specifications grounded on `AXIOM-001` MUST reference sibling or external in
 
 - **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_wztuvqlwxv3o4pl7npjjoxjvcy`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `SPEC-007`
 
 # SPEC-001: Declarative Application Firewall and Shadow Observation
 
@@ -171,6 +172,7 @@ This specification defines the normative clean-room contract for declarative mac
 
 - **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_qu3274pxnvwkfz4tcbiwbss5qa`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `SPEC-007`
 
 # SPEC-002: Netfilter Identity, Protected Enforcement, and Incident Journal
 
@@ -710,7 +712,8 @@ This specification defines the clean-room contract for the Mac Bastion read-only
 
 ### SPEC-007: Retained netfilter digest wire contract and aggregate-only rendering
 
-- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_5hjzaghapqcrvcktvl4ckssuum`)
+- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_uq6p3hrrncefau2cv6qrsyy7oq`)
+- **Grounded On:** `SPEC-001`, `SPEC-002`
 
 # SPEC-007: Retained Netfilter Digest Wire Contract and Aggregate-Only Rendering
 
