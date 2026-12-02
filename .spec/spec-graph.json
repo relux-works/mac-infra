@@ -3,7 +3,7 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 130,
+  "board_seq": 132,
   "stats": {
     "total_nodes": 8,
     "by_type": {
@@ -13,7 +13,7 @@
     "by_state": {
       "accepted": 8
     },
-    "support_edges": 3
+    "support_edges": 2
   },
   "nodes": [
     {
@@ -80,12 +80,12 @@
       "key": "SPEC-005",
       "entity_id": "ent_5eqeso4bwg6mqigksglfhuqfsa",
       "type": "spec",
-      "title": "Hardware-backed key custody, SSH signer and KEK boundary",
+      "title": "SPEC-005: Hardware-backed key custody, signer contract 1, SSH agent bridge and KEK boundary",
       "state": "accepted",
-      "support_state": "unsupported",
-      "rev_no": 1,
-      "rev_id": "rev_ttywcpg75r5mdblm3zjmf2pfte",
-      "depth": 1,
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_lsyopotu5jznumxmbkiyp3mrvi",
+      "depth": 0,
       "file": "specs/SPEC-005.md"
     },
     {
@@ -114,11 +114,6 @@
     }
   ],
   "edges": [
-    {
-      "source": "AXIOM-001",
-      "target": "SPEC-005",
-      "kind": "supports"
-    },
     {
       "source": "AXIOM-001",
       "target": "SPEC-006",
