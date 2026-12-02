@@ -3,7 +3,7 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 126,
+  "board_seq": 128,
   "stats": {
     "total_nodes": 8,
     "by_type": {
@@ -13,7 +13,7 @@
     "by_state": {
       "accepted": 8
     },
-    "support_edges": 5
+    "support_edges": 4
   },
   "nodes": [
     {
@@ -56,12 +56,12 @@
       "key": "SPEC-003",
       "entity_id": "ent_xyl3tdoy2jkycwf35qaz6ugwcm",
       "type": "spec",
-      "title": "Host health watchdog and heavy-lane admission",
+      "title": "SPEC-003: Host health watchdog and heavy-lane admission",
       "state": "accepted",
-      "support_state": "unsupported",
-      "rev_no": 1,
-      "rev_id": "rev_gb6yknsmo7cgbxhjfnmrjtfkgq",
-      "depth": 1,
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_63fxww4ofnzvnmflaasyjtodu4",
+      "depth": 0,
       "file": "specs/SPEC-003.md"
     },
     {
@@ -114,11 +114,6 @@
     }
   ],
   "edges": [
-    {
-      "source": "AXIOM-001",
-      "target": "SPEC-003",
-      "kind": "supports"
-    },
     {
       "source": "AXIOM-001",
       "target": "SPEC-004",
