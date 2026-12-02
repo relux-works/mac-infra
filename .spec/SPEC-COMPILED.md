@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `142`
-- **Published Nodes:** `8` (`2` support edges)
+- **Board Sequence (`board_seq`):** `144`
+- **Published Nodes:** `8` (`3` support edges)
 
 ## Table of Contents
 
@@ -24,7 +24,7 @@
 ### AXIOM-001: Workstation safety, custody and honest operational evidence
 
 - **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
-- **Supports:** `SPEC-001`, `SPEC-002`
+- **Supports:** `SPEC-001`, `SPEC-002`, `SPEC-003`
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 
@@ -279,7 +279,8 @@ This specification defines the clean-room contract for the macOS NetworkExtensio
 
 ### SPEC-003: Host health watchdog and heavy-lane admission
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_63fxww4ofnzvnmflaasyjtodu4`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_y4th3keu4gi6acspxlfjeadmu4`)
+- **Grounded On:** `AXIOM-001`
 
 # SPEC-003: Host Health Watchdog and Heavy-Lane Admission
 

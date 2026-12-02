@@ -1,6 +1,7 @@
-<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=2 rev_id=rev_63fxww4ofnzvnmflaasyjtodu4 -->
+<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=3 rev_id=rev_y4th3keu4gi6acspxlfjeadmu4 -->
 
-> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_63fxww4ofnzvnmflaasyjtodu4`)
+> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_y4th3keu4gi6acspxlfjeadmu4`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 
 # SPEC-003: Host Health Watchdog and Heavy-Lane Admission
 
