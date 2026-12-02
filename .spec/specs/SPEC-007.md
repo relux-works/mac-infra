@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_uq6p3hrrncefau2cv6qrsyy7oq`)
 > **Grounded On:** [SPEC-001](./SPEC-001.md), [SPEC-002](./SPEC-002.md)
+> **Supports:** [CONF-007](./CONF-007.md)
 
 # SPEC-007: Retained Netfilter Digest Wire Contract and Aggregate-Only Rendering
 

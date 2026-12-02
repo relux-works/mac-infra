@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `165`
-- **Published Nodes:** `14` (`14` support edges)
+- **Board Sequence (`board_seq`):** `167`
+- **Published Nodes:** `15` (`15` support edges)
 
 ## Table of Contents
 
@@ -23,6 +23,7 @@
   - [`CONF-004` — CONF-004: Read-Only Security Posture, Baselines & Drift Conformance Suite](./specs/CONF-004.md) (`accepted`)
   - [`CONF-005` — CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite](./specs/CONF-005.md) (`accepted`)
   - [`CONF-006` — CONF-006: Diagnostics, Profiling, Cleanup Planning & Policy Journal Conformance Suite](./specs/CONF-006.md) (`accepted`)
+  - [`CONF-007` — CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite](./specs/CONF-007.md) (`accepted`)
 
 ---
 
@@ -725,6 +726,7 @@ This specification defines the clean-room contract for the Mac Bastion read-only
 
 - **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_uq6p3hrrncefau2cv6qrsyy7oq`)
 - **Grounded On:** `SPEC-001`, `SPEC-002`
+- **Supports:** `CONF-007`
 
 # SPEC-007: Retained Netfilter Digest Wire Contract and Aggregate-Only Rendering
 
@@ -939,6 +941,28 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
   - `cmd/mac-policy-journal/main_test.go`, `internal/policyjournal/{journal_test,darwin_test,source_test}.go`
 - **Positive Suites:** `TestDefaultCaptureCommandsAreAbsoluteAndReadOnly`, `TestParsePS`, `TestTopByCPUAndRSS`, `TestSummarizeGroupsFindsHotCompositorAndDockerProcesses`, `TestRunReadOnlyCommandsDoNotMutateScannedFiles`, `TestScanDedupesHardLinksByDeviceAndInode`, `TestBuildTargetPlanFindsGeneratedAndReviewOnlyCandidates`, `TestBuildPlanIsDeterministicForFixtures`, `TestVnodeWriteAndReplacement`, `TestPrivateJournalAdmission`, `TestInputOperationVocabulary`.
 - **Negative & Refusal Suites:** `TestDefaultCaptureCommandsAreAbsoluteReadOnlyAndIncludeLogsOnlyWhenRequested`, `TestScanSkipsSymlinksWithoutFollowingTargets`, `TestRunHasNoCleanDeletionCommand`, `TestRunTargetRefusesDangerousRootAndDoesNotWriteJSON`, `TestRunPermissionsOpenReturnsNotImplemented`, `TestBuildTargetPlanMarksSymlinkGeneratedCandidateReviewOnly`, `TestEventOnlyIsNotReadIsolation`, `TestJournalNameForms`, `TestJournalSeparatedFromPolicyInputs`, `TestRunStopsWhenJournalDirIsHome`.
+
+---
+
+### CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite
+
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r1` (`rev_26yj4jgypfrbwge735u3yogimi`)
+- **Grounded On:** `SPEC-007`
+
+# CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite
+
+- **Governing Specification:** `SPEC-007` (`MB-DIG-001`..`MB-DIG-007`)
+- **Runner Tool:** `TOOL-004` (`go vet ./... && go test -race -count=1 ./internal/security/firewallwatch ./cmd/mac-firewall` on Secondary Verification Host)
+- **Canonical Vector Corpus:** `internal/security/firewallwatch/testdata/netfilter-digest-wire-v1.json` (`schema: "mac-infra.netfilter-digest-contract-fixtures/v1"`, `contract_revision: 3`, **41 cases**: 12 event witnesses, 4 coverage witnesses, 1 journal witness, 8 availability/journal/stall cases, and 16 negative/wire-control refusal cases enforcing `healthy_flow_zero_allowed: false` across all 41 cases).
+- **Executing Test Suites:**
+  - `internal/security/firewallwatch/netfilter_digest_test.go`
+  - `internal/security/firewallwatch/netfilter_digest_rows_test.go`
+  - `internal/security/firewallwatch/netfilter_digest_coverage_test.go`
+  - `internal/security/firewallwatch/netfilter_digest_alarms_test.go`
+  - `internal/security/firewallwatch/netfilter_digest_fixtures_test.go`
+  - `internal/security/firewallwatch/netfilter_digest_availability_fixtures_test.go`
+  - `cmd/mac-firewall/watch_netfilter_digest_test.go`
+- **Coverage & Refusal Assertions:** Additive legacy split identity (`TestNetfilterDigestAdditiveLegacyProjection`), exact inclusive windows & sum reconciliation, bytewise tuple ordering, coverage eviction precedence (`coverage_evicted > stall > covered > legacy_unknown > not_running`), read-only journal chain verification, closed alarm reasons (`not_found|unreadable|unsafe_path|malformed|chain_invalid`), and room-safe aggregate projection (`room-safe-aggregate`, `room-sensitive-plant`).
 
 ---
 

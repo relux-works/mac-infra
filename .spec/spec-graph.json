@@ -3,18 +3,18 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 165,
+  "board_seq": 167,
   "stats": {
-    "total_nodes": 14,
+    "total_nodes": 15,
     "by_type": {
       "axiom": 1,
-      "conformance": 6,
+      "conformance": 7,
       "spec": 7
     },
     "by_state": {
-      "accepted": 14
+      "accepted": 15
     },
-    "support_edges": 14
+    "support_edges": 15
   },
   "nodes": [
     {
@@ -184,6 +184,18 @@
       "rev_id": "rev_hah44nkvnf4devna5vwelneq44",
       "depth": 2,
       "file": "specs/CONF-006.md"
+    },
+    {
+      "key": "CONF-007",
+      "entity_id": "ent_m4u44t5r5xrg66ubwhlf6yakai",
+      "type": "conformance",
+      "title": "CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_26yj4jgypfrbwge735u3yogimi",
+      "depth": 3,
+      "file": "specs/CONF-007.md"
     }
   ],
   "edges": [
@@ -255,6 +267,11 @@
     {
       "source": "SPEC-006",
       "target": "CONF-006",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-007",
+      "target": "CONF-007",
       "kind": "supports"
     }
   ]
