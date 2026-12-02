@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `140`
-- **Published Nodes:** `8` (`1` support edges)
+- **Board Sequence (`board_seq`):** `142`
+- **Published Nodes:** `8` (`2` support edges)
 
 ## Table of Contents
 
@@ -24,7 +24,7 @@
 ### AXIOM-001: Workstation safety, custody and honest operational evidence
 
 - **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
-- **Supports:** `SPEC-001`
+- **Supports:** `SPEC-001`, `SPEC-002`
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 
@@ -169,7 +169,8 @@ This specification defines the normative clean-room contract for declarative mac
 
 ### SPEC-002: Netfilter identity, protected enforcement and incident journal
 
-- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_dfcrmp5fwp3ye2ga72yjg4gkeu`)
+- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_qu3274pxnvwkfz4tcbiwbss5qa`)
+- **Grounded On:** `AXIOM-001`
 
 # SPEC-002: Netfilter Identity, Protected Enforcement, and Incident Journal
 
