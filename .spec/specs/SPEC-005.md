@@ -1,6 +1,6 @@
 <!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=2 rev_id=rev_lsyopotu5jznumxmbkiyp3mrvi -->
 
-> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_lsyopotu5jznumxmbkiyp3mrvi`)
+> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_lsyopotu5jznumxmbkiyp3mrvi`)
 
 # SPEC-005: Hardware-Backed Key Custody, Signer Contract 1, SSH Agent Bridge, and KEK Boundary
 

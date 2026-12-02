@@ -1,7 +1,7 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `136`
+- **Board Sequence (`board_seq`):** `138`
 - **Published Nodes:** `8` (`0` support edges)
 
 ## Table of Contents
@@ -23,7 +23,7 @@
 
 ### AXIOM-001: Workstation safety, custody and honest operational evidence
 
-- **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_4vlrxot3svt7osggznnibrhk7q`)
+- **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 
@@ -63,7 +63,7 @@ All specifications grounded on `AXIOM-001` MUST reference sibling or external in
 
 ### SPEC-001: Declarative application firewall and shadow observation
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_7q56l62qqjtft5oi45z6v4blvi`)
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_7q56l62qqjtft5oi45z6v4blvi`)
 
 # SPEC-001: Declarative Application Firewall and Shadow Observation
 
@@ -167,7 +167,7 @@ This specification defines the normative clean-room contract for declarative mac
 
 ### SPEC-002: Netfilter identity, protected enforcement and incident journal
 
-- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_dfcrmp5fwp3ye2ga72yjg4gkeu`)
+- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_dfcrmp5fwp3ye2ga72yjg4gkeu`)
 
 # SPEC-002: Netfilter Identity, Protected Enforcement, and Incident Journal
 
@@ -276,7 +276,7 @@ This specification defines the clean-room contract for the macOS NetworkExtensio
 
 ### SPEC-003: Host health watchdog and heavy-lane admission
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_63fxww4ofnzvnmflaasyjtodu4`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_63fxww4ofnzvnmflaasyjtodu4`)
 
 # SPEC-003: Host Health Watchdog and Heavy-Lane Admission
 
@@ -387,7 +387,7 @@ This specification defines the clean-room contract for the host health watchdog 
 
 ### SPEC-004: Read-only security posture, baselines and coverage-aware drift
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_2bixakqbcnos52gyeuoktghvoy`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_2bixakqbcnos52gyeuoktghvoy`)
 
 # SPEC-004: Read-Only Security Posture, Baselines, and Coverage-Aware Drift
 
@@ -502,7 +502,7 @@ This specification defines the clean-room contract for bounded, read-only macOS 
 
 ### SPEC-005: Hardware-backed key custody, signer contract 1, SSH agent bridge and KEK boundary
 
-- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_lsyopotu5jznumxmbkiyp3mrvi`)
+- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_lsyopotu5jznumxmbkiyp3mrvi`)
 
 # SPEC-005: Hardware-Backed Key Custody, Signer Contract 1, SSH Agent Bridge, and KEK Boundary
 
@@ -607,7 +607,7 @@ This specification defines the clean-room contract for hardware-backed P-256 key
 
 ### SPEC-006: Operational diagnostics, profiling and workspace hygiene
 
-- **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_szf3lqhtg27bqlfbn6jresz5ru`)
+- **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_szf3lqhtg27bqlfbn6jresz5ru`)
 
 # SPEC-006: Operational Diagnostics, Profiling, and Workspace Hygiene
 
@@ -703,7 +703,7 @@ This specification defines the clean-room contract for the Mac Bastion read-only
 
 ### SPEC-007: Retained netfilter digest wire contract and aggregate-only rendering
 
-- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_5hjzaghapqcrvcktvl4ckssuum`)
+- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_5hjzaghapqcrvcktvl4ckssuum`)
 
 # SPEC-007: Retained Netfilter Digest Wire Contract and Aggregate-Only Rendering
 

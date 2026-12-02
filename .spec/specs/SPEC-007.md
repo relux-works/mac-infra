@@ -1,6 +1,6 @@
 <!-- axiloom-spec-sync: key=SPEC-007 type=spec state=accepted rev_no=2 rev_id=rev_5hjzaghapqcrvcktvl4ckssuum -->
 
-> **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_5hjzaghapqcrvcktvl4ckssuum`)
+> **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_5hjzaghapqcrvcktvl4ckssuum`)
 
 # SPEC-007: Retained Netfilter Digest Wire Contract and Aggregate-Only Rendering
 
