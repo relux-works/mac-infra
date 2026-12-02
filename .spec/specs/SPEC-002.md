@@ -1,7 +1,6 @@
 <!-- axiloom-spec-sync: key=SPEC-002 type=spec state=accepted rev_no=2 rev_id=rev_dfcrmp5fwp3ye2ga72yjg4gkeu -->
 
 > **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_dfcrmp5fwp3ye2ga72yjg4gkeu`)
-> **Supports:** [SPEC-007](./SPEC-007.md)
 
 # SPEC-002: Netfilter Identity, Protected Enforcement, and Incident Journal
 
