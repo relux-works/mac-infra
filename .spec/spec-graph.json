@@ -3,18 +3,18 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 159,
+  "board_seq": 161,
   "stats": {
-    "total_nodes": 11,
+    "total_nodes": 12,
     "by_type": {
       "axiom": 1,
-      "conformance": 3,
+      "conformance": 4,
       "spec": 7
     },
     "by_state": {
-      "accepted": 11
+      "accepted": 12
     },
-    "support_edges": 11
+    "support_edges": 12
   },
   "nodes": [
     {
@@ -148,6 +148,18 @@
       "rev_id": "rev_5xi7hcwbiys3ttr6nv53nrcg7i",
       "depth": 2,
       "file": "specs/CONF-003.md"
+    },
+    {
+      "key": "CONF-004",
+      "entity_id": "ent_kc7bbkwyaqabtajmgcm6v4lbhq",
+      "type": "conformance",
+      "title": "CONF-004: Read-Only Security Posture, Baselines \u0026 Drift Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_ahenflxmjvaipnudbztg3mbu5u",
+      "depth": 2,
+      "file": "specs/CONF-004.md"
     }
   ],
   "edges": [
@@ -204,6 +216,11 @@
     {
       "source": "SPEC-003",
       "target": "CONF-003",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-004",
+      "target": "CONF-004",
       "kind": "supports"
     }
   ]

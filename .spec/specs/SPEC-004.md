@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_l5iy4lqv46ngvwidxgeddkalrm`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-004](./CONF-004.md)
 
 # SPEC-004: Read-Only Security Posture, Baselines, and Coverage-Aware Drift
 

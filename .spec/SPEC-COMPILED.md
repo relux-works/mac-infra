@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `159`
-- **Published Nodes:** `11` (`11` support edges)
+- **Board Sequence (`board_seq`):** `161`
+- **Published Nodes:** `12` (`12` support edges)
 
 ## Table of Contents
 
@@ -20,6 +20,7 @@
   - [`CONF-001` — CONF-001: Declarative Firewall & Shadow Watch Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: Netfilter Identity, Protect-List & Incident Journal Conformance Suite](./specs/CONF-002.md) (`accepted`)
   - [`CONF-003` — CONF-003: Host Health Watchdog & Exec-Degraded Flag Conformance Suite](./specs/CONF-003.md) (`accepted`)
+  - [`CONF-004` — CONF-004: Read-Only Security Posture, Baselines & Drift Conformance Suite](./specs/CONF-004.md) (`accepted`)
 
 ---
 
@@ -400,6 +401,7 @@ This specification defines the clean-room contract for the host health watchdog 
 
 - **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_l5iy4lqv46ngvwidxgeddkalrm`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-004`
 
 # SPEC-004: Read-Only Security Posture, Baselines, and Coverage-Aware Drift
 
@@ -879,6 +881,24 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
 - **Vector & Suite Path:** `sysadmin/cmd/host-watch/main_test.go` (65 deterministic unit/race/security tests)
 - **Positive Suites:** `TestParseLaunchctl`, `TestCountStuckExecs`, `TestParseSwapAndEtime`, `TestHealthyIsQuiet`, `TestCrashDegradesQueuesThenRecovers`, `TestFlagWriteRetriedDuringIncident`, `TestJudgeProbe`, `TestBacklogDrainsInBoundedPosts`, `TestDeliveryInvariantRestartAtEachStep`, `TestReportSourcesIndependent`, `TestRetiredMoveIsNotANewReport`, `TestReportThrottle`, `TestFlagFileSafety`, `TestValidate`, `TestValidateAddressingIntent`.
 - **Negative & Refusal Suites:** `TestUnknownEvidenceNeverClears`, `TestHungProbeNotStacked`, `TestDryRunStateDoesNotSuppressLiveFlag`, `TestDryRunLeavesLiveIncident`, `TestOnceIsReadOnly`, `TestFlagPathExactAndNoSymlinks`, `TestFlagSymlinkAfterStartup`, `TestFlagSwapBetweenCheckAndUse`, `TestFlagSameInodeSwap`, `TestFlagLeafSymlink`, `TestStateDirModes`, `TestRunnerBoundsLaunchStage`, `TestProbeBeforeIncidentIsNotEvidence`, `TestObservationGapResetsWindow`, `TestStalledObservationResetsWindow`, `TestEventsFileNoFollow`, `TestEventLogFIFODoesNotBlock`, `TestStateFormatStrict`, `TestStateTrailingContentRefused`, `TestReportScanDeadline`, `TestPathsMustBeClean`.
+
+---
+
+### CONF-004: Read-Only Security Posture, Baselines & Drift Conformance Suite
+
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_ahenflxmjvaipnudbztg3mbu5u`)
+- **Grounded On:** `SPEC-004`
+
+# CONF-004: Read-Only Security Posture, Baselines & Drift Conformance Suite
+
+- **Governing Specification:** `SPEC-004` (`MB-SEC-001`..`MB-SEC-007`)
+- **Runner Tool:** `TOOL-003` (`go vet ./... && go test -race -count=1 ./cmd/mac-security ./internal/security` on Secondary Verification Host)
+- **Vector & Fixture Paths:**
+  - `internal/security/testdata/lsof-listen-host-261018.txt`
+  - `cmd/mac-security/main_test.go`
+  - `internal/security/{security,posture,persistence,exposure,ssh,ioc}_test.go`
+- **Positive Suites:** `TestObserveEvidence`, `TestPostureStrictProtectionStates`, `TestPostureXProtectVersionIsLimitedEvidence`, `TestExposureListenerParserRealLsof`, `TestExposureListenerParserQueueFields`, `TestExposureFirewallStrictStates`, `TestSSHHygieneDeclarationsAndSecretSuppression`, `TestPersistenceDriftAndLostCoverage`, `TestIOCPlantedAndHarmlessControl`, `TestMergeIOCRules`.
+- **Negative & Refusal Suites:** `TestCommandValidation`, `TestRunnerClosedVocabularyAndOutputBound`, `TestPostureUpdatePreferencesDoNotInventDefaults`, `TestSecurityCollectorsFixedCommandsAndAbsentEvidence`, `TestExposureListenerParser`, `TestExposureListenerEmptyAndFailure`, `TestExposurePacketFilterStrictState`, `TestExposureSharingCoverage`, `TestSSHDoesNotExpandPrivateKeyInclude`, `TestSSHUnsafeConfigDirectoryPartial`, `TestBaselinePrivateNoOverwriteAndValidation`, `TestPersistenceSymlinkAndCancellation`, `TestBaselineRejectsAmbiguousMembers`, `TestBaselineRejectsCaseAliases`, `TestMissingSourceUnsafeAncestor`, `TestPersistenceEntryBound`, `TestIOCPluginClosedTarget`.
 
 ---
 
