@@ -1,6 +1,7 @@
 <!-- axiloom-spec-sync: key=AXIOM-001 type=axiom state=accepted rev_no=3 rev_id=rev_ludjkul2yn2gxq3ivhfb7xfcu4 -->
 
 > **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
+> **Supports:** [SPEC-001](./SPEC-001.md)
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 

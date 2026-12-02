@@ -1,6 +1,7 @@
-<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=2 rev_id=rev_7q56l62qqjtft5oi45z6v4blvi -->
+<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=3 rev_id=rev_wztuvqlwxv3o4pl7npjjoxjvcy -->
 
-> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_7q56l62qqjtft5oi45z6v4blvi`)
+> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_wztuvqlwxv3o4pl7npjjoxjvcy`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 
 # SPEC-001: Declarative Application Firewall and Shadow Observation
 

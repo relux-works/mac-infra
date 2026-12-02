@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `138`
-- **Published Nodes:** `8` (`0` support edges)
+- **Board Sequence (`board_seq`):** `140`
+- **Published Nodes:** `8` (`1` support edges)
 
 ## Table of Contents
 
@@ -24,6 +24,7 @@
 ### AXIOM-001: Workstation safety, custody and honest operational evidence
 
 - **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
+- **Supports:** `SPEC-001`
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 
@@ -63,7 +64,8 @@ All specifications grounded on `AXIOM-001` MUST reference sibling or external in
 
 ### SPEC-001: Declarative application firewall and shadow observation
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_7q56l62qqjtft5oi45z6v4blvi`)
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_wztuvqlwxv3o4pl7npjjoxjvcy`)
+- **Grounded On:** `AXIOM-001`
 
 # SPEC-001: Declarative Application Firewall and Shadow Observation
 
