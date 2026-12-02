@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_y4th3keu4gi6acspxlfjeadmu4`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-003](./CONF-003.md)
 
 # SPEC-003: Host Health Watchdog and Heavy-Lane Admission
 

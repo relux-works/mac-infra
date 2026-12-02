@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `157`
-- **Published Nodes:** `10` (`10` support edges)
+- **Board Sequence (`board_seq`):** `159`
+- **Published Nodes:** `11` (`11` support edges)
 
 ## Table of Contents
 
@@ -19,6 +19,7 @@
 - **7. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Declarative Firewall & Shadow Watch Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: Netfilter Identity, Protect-List & Incident Journal Conformance Suite](./specs/CONF-002.md) (`accepted`)
+  - [`CONF-003` — CONF-003: Host Health Watchdog & Exec-Degraded Flag Conformance Suite](./specs/CONF-003.md) (`accepted`)
 
 ---
 
@@ -286,6 +287,7 @@ This specification defines the clean-room contract for the macOS NetworkExtensio
 
 - **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_y4th3keu4gi6acspxlfjeadmu4`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-003`
 
 # SPEC-003: Host Health Watchdog and Heavy-Lane Admission
 
@@ -862,6 +864,21 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
 - **Positive Suites:** `ownAuditTokenResolves`, `pidFallbackResolvesSignedPlatformBinary`, `protectListDecoding`, `protectListMatching`, `killDropsWatchedFlows`, `blocksExpireAndAreBounded`, `TestRingBounded`, `TestConcurrentAppends`, `TestKillJournalsAndReports`, `TestBlockAndUnblock`, `TestReported`, `TestReconcileAction`.
 - **Negative & Refusal Suites:** `unsignedAndUnreadablePaths`, `goneOrReusedPidsAreUnresolved`, `noProtectListMeansNoEnforcement`, `protectedFlowsAreNeverKilled`, `fileTrustCases`, `TestProtectListFileTrust`, `TestRefusedProtectListNeverExecutes`, `TestNoKillWithoutJournal`, `TestTamperDetected`, `TestReplacedRecordBreaksChain`, `TestReadExistingUnsafePaths`, `TestReadExistingMalformed`, `TestReadExistingChainBeforeSelection`.
 - **Explicit Bounds:** Live System Extension activation and third-party VPN coexistence require attended owner authorization and are outside automated unit gates.
+
+---
+
+### CONF-003: Host Health Watchdog & Exec-Degraded Flag Conformance Suite
+
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_5xi7hcwbiys3ttr6nv53nrcg7i`)
+- **Grounded On:** `SPEC-003`
+
+# CONF-003: Host Health Watchdog & Exec-Degraded Flag Conformance Suite
+
+- **Governing Specification:** `SPEC-003` (`MB-HOST-001`..`MB-HOST-007`)
+- **Runner Tool:** `TOOL-007` (`cd sysadmin && go vet ./... && go test -race -count=1 ./...` on Secondary Verification Host)
+- **Vector & Suite Path:** `sysadmin/cmd/host-watch/main_test.go` (65 deterministic unit/race/security tests)
+- **Positive Suites:** `TestParseLaunchctl`, `TestCountStuckExecs`, `TestParseSwapAndEtime`, `TestHealthyIsQuiet`, `TestCrashDegradesQueuesThenRecovers`, `TestFlagWriteRetriedDuringIncident`, `TestJudgeProbe`, `TestBacklogDrainsInBoundedPosts`, `TestDeliveryInvariantRestartAtEachStep`, `TestReportSourcesIndependent`, `TestRetiredMoveIsNotANewReport`, `TestReportThrottle`, `TestFlagFileSafety`, `TestValidate`, `TestValidateAddressingIntent`.
+- **Negative & Refusal Suites:** `TestUnknownEvidenceNeverClears`, `TestHungProbeNotStacked`, `TestDryRunStateDoesNotSuppressLiveFlag`, `TestDryRunLeavesLiveIncident`, `TestOnceIsReadOnly`, `TestFlagPathExactAndNoSymlinks`, `TestFlagSymlinkAfterStartup`, `TestFlagSwapBetweenCheckAndUse`, `TestFlagSameInodeSwap`, `TestFlagLeafSymlink`, `TestStateDirModes`, `TestRunnerBoundsLaunchStage`, `TestProbeBeforeIncidentIsNotEvidence`, `TestObservationGapResetsWindow`, `TestStalledObservationResetsWindow`, `TestEventsFileNoFollow`, `TestEventLogFIFODoesNotBlock`, `TestStateFormatStrict`, `TestStateTrailingContentRefused`, `TestReportScanDeadline`, `TestPathsMustBeClean`.
 
 ---
 
