@@ -1,0 +1,148 @@
+{
+  "schema": "axiloom-spec-graph/v2",
+  "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
+  "project_slug": "mac-bastion",
+  "project_name": "Mac Bastion",
+  "board_seq": 124,
+  "stats": {
+    "total_nodes": 8,
+    "by_type": {
+      "axiom": 1,
+      "spec": 7
+    },
+    "by_state": {
+      "accepted": 8
+    },
+    "support_edges": 6
+  },
+  "nodes": [
+    {
+      "key": "AXIOM-001",
+      "entity_id": "ent_omsnwrkqhvm2a5x65fzzcekjbi",
+      "type": "axiom",
+      "title": "AXIOM-001: Workstation safety, custody and honest operational evidence",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_4vlrxot3svt7osggznnibrhk7q",
+      "depth": 0,
+      "file": "specs/AXIOM-001.md"
+    },
+    {
+      "key": "SPEC-001",
+      "entity_id": "ent_ksjh4szcec56ojolzl7m2qdcxe",
+      "type": "spec",
+      "title": "SPEC-001: Declarative application firewall and shadow observation",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_7q56l62qqjtft5oi45z6v4blvi",
+      "depth": 0,
+      "file": "specs/SPEC-001.md"
+    },
+    {
+      "key": "SPEC-002",
+      "entity_id": "ent_wedcpipnk3t37oo4ptuign2mwi",
+      "type": "spec",
+      "title": "Netfilter identity, protected enforcement and incident journal",
+      "state": "accepted",
+      "support_state": "unsupported",
+      "rev_no": 1,
+      "rev_id": "rev_tgxph5kncbx55vozhwrg626qru",
+      "depth": 1,
+      "file": "specs/SPEC-002.md"
+    },
+    {
+      "key": "SPEC-003",
+      "entity_id": "ent_xyl3tdoy2jkycwf35qaz6ugwcm",
+      "type": "spec",
+      "title": "Host health watchdog and heavy-lane admission",
+      "state": "accepted",
+      "support_state": "unsupported",
+      "rev_no": 1,
+      "rev_id": "rev_gb6yknsmo7cgbxhjfnmrjtfkgq",
+      "depth": 1,
+      "file": "specs/SPEC-003.md"
+    },
+    {
+      "key": "SPEC-004",
+      "entity_id": "ent_e4pvj44z44mgzzx2jdeo5sta5e",
+      "type": "spec",
+      "title": "Read-only security posture, baselines and coverage-aware drift",
+      "state": "accepted",
+      "support_state": "unsupported",
+      "rev_no": 1,
+      "rev_id": "rev_nc6guusfqfekrmarvfl7n4xhoa",
+      "depth": 1,
+      "file": "specs/SPEC-004.md"
+    },
+    {
+      "key": "SPEC-005",
+      "entity_id": "ent_5eqeso4bwg6mqigksglfhuqfsa",
+      "type": "spec",
+      "title": "Hardware-backed key custody, SSH signer and KEK boundary",
+      "state": "accepted",
+      "support_state": "unsupported",
+      "rev_no": 1,
+      "rev_id": "rev_ttywcpg75r5mdblm3zjmf2pfte",
+      "depth": 1,
+      "file": "specs/SPEC-005.md"
+    },
+    {
+      "key": "SPEC-006",
+      "entity_id": "ent_folv3c6pt55at5a3cpzdlsg5tu",
+      "type": "spec",
+      "title": "Operational diagnostics, process priority and repository hygiene",
+      "state": "accepted",
+      "support_state": "unsupported",
+      "rev_no": 1,
+      "rev_id": "rev_fn3pn4jkzlgtucrbspbjuz6xqy",
+      "depth": 1,
+      "file": "specs/SPEC-006.md"
+    },
+    {
+      "key": "SPEC-007",
+      "entity_id": "ent_plhd3kczvg3hy2wojmh5mg2t6y",
+      "type": "spec",
+      "title": "Retained netfilter digest wire contract and aggregate-only rendering",
+      "state": "accepted",
+      "support_state": "unsupported",
+      "rev_no": 1,
+      "rev_id": "rev_kyabn4q6s6rpelxfzdgzxwjwoy",
+      "depth": 2,
+      "file": "specs/SPEC-007.md"
+    }
+  ],
+  "edges": [
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-002",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-003",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-004",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-005",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-006",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-002",
+      "target": "SPEC-007",
+      "kind": "supports"
+    }
+  ]
+}

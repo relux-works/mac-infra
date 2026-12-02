@@ -1,0 +1,332 @@
+# Mac Bastion — Unified Compiled Specification
+
+- **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
+- **Board Sequence (`board_seq`):** `124`
+- **Published Nodes:** `8` (`6` support edges)
+
+## Table of Contents
+
+- **1. Root Axioms (Foundational Invariants)**
+  - [`AXIOM-001` — AXIOM-001: Workstation safety, custody and honest operational evidence](./specs/AXIOM-001.md) (`accepted`)
+- **3. Normative Specifications (RFC 2119 / RFC 8174)**
+  - [`SPEC-001` — SPEC-001: Declarative application firewall and shadow observation](./specs/SPEC-001.md) (`accepted`)
+  - [`SPEC-002` — Netfilter identity, protected enforcement and incident journal](./specs/SPEC-002.md) (`accepted`)
+  - [`SPEC-003` — Host health watchdog and heavy-lane admission](./specs/SPEC-003.md) (`accepted`)
+  - [`SPEC-004` — Read-only security posture, baselines and coverage-aware drift](./specs/SPEC-004.md) (`accepted`)
+  - [`SPEC-005` — Hardware-backed key custody, SSH signer and KEK boundary](./specs/SPEC-005.md) (`accepted`)
+  - [`SPEC-006` — Operational diagnostics, process priority and repository hygiene](./specs/SPEC-006.md) (`accepted`)
+  - [`SPEC-007` — Retained netfilter digest wire contract and aggregate-only rendering](./specs/SPEC-007.md) (`accepted`)
+
+---
+
+## 1. Root Axioms (Foundational Invariants)
+
+### AXIOM-001: Workstation safety, custody and honest operational evidence
+
+- **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_4vlrxot3svt7osggznnibrhk7q`)
+- **Supports:** `SPEC-002`, `SPEC-003`, `SPEC-004`, `SPEC-005`, `SPEC-006`
+
+# AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
+
+## 1. Abstract, Scope & Non-Goals
+
+This foundational axiom establishes the non-negotiable operational safety, hardware custody, read-only observation, privacy, and empirical evidence invariants governing the **Mac Bastion** product suite (`mac-firewall`, `apps/netfilter`, `mac-security`, `mac-keyvault`, `mac-keyvault-enclave`, `mac-keyvault-kek`, `mac-load-profile`, `mac-video-profile`, `mac-disk-profile`, `mac-cleanup`, `mac-policy-journal`, and `sysadmin/cmd/host-watch`).
+
+**Normative Keywords:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document and all specifications grounded on it are to be interpreted as described in BCP 14 (RFC 2119 and RFC 8174) when, and only when, they appear in all capitals.
+
+**Non-Goals & Abstract Out-of-Scope Subsystem Boundaries:**
+All specifications grounded on `AXIOM-001` MUST reference sibling or external infrastructure strictly through abstract interface contracts and MUST mark those subsystems **out of scope** for Mac Bastion:
+1. **External Tunnel / VPN Provider (out of scope):** Network tunnel lifecycle, routing tables, split-DNS, and live packet-tunnel validation (for example, WireGuard/VLESS/OpenConnect wrappers) are external subsystems. Mac Bastion MAY observe local process/network evidence read-only, MUST NOT mutate active tunnel interfaces on an interactive primary workstation, and MUST delegate live tunnel operations to an authorized external provider running on an isolated secondary verification host.
+2. **External Agent Runtime / Seat Provider (out of scope):** Supervised agent sessions, process scheduling, seat confinement, and inter-agent messaging (for example, Haligward Sanctuary or agent CLI harnesses) are external subsystems. Mac Bastion MUST NOT silently restart, terminate, or mutate live external runtime sessions without explicit operator authority.
+3. **External SSO / Identity & Grant Provider (out of scope):** Federated identity issuance, single sign-on login flows, organizational role grants, and remote attestation authorities (for example, external OIDC/SSO registries) are external subsystems. Local Mac Bastion custody interfaces bind strictly to local OS kernel peer credentials, code-signing identities, and explicit local policy records.
+4. **External Host Sysadmin & Ops Delivery Plane (out of scope):** Fleet host administration, unattended LaunchDaemon deployment, live PF firewall mutation, and external room/chat alert delivery belong to an external ops plane consuming Mac Bastion's read-only aggregate contracts.
+
+## 2. Terminology & Numbered Rule Inventory
+
+- **Interactive Primary Workstation:** The operator's active GUI workstation hosting live interactive sessions.
+- **Secondary Verification Host:** A dedicated remote build/verification host used to offload race-enabled test suites and authorized integration checks.
+- **Attended Owner Decision:** An explicit interactive approval performed by the local workstation owner (for example, Touch ID, login password, or explicit CLI confirmation flag).
+- **Unknown Coverage:** An explicit machine-readable verdict denoting inaccessible, truncated, timed-out, or root-gated evidence; NEVER silently coerced to healthy or empty.
+
+| Rule ID | State | Normative Requirement |
+| --- | --- | --- |
+| `MB-SAFE-001` | `decided` | Automated tools and agents MUST NOT start, stop, test, or mutate external VPN/TUN interfaces or live PF firewall rules on an Interactive Primary Workstation. Any live tunnel verification belongs to an out-of-scope Tunnel/VPN Provider on an authorized Secondary Verification Host after explicit operator verification of active processes (`PID`, birth time, `cwd`). |
+| `MB-SAFE-002` | `decided` | Privileged actions — `sudo`, privileged helper or `LaunchDaemon` installation, Keychain ACL changes, and production key-custody binary rebuilds — REQUIRE an Attended Owner Decision and MUST NEVER execute unattended. Live external agent sessions MUST be preserved absent an explicit move/restart directive. |
+| `MB-SAFE-003` | `decided` | Audit and diagnostic collectors MUST be bounded in wall-clock time, output bytes, filesystem depth, and entry count; MUST be read-only (no shell, no `sudo`, no silent remediation); MUST exclude credentials, secret payloads, and raw command error dumps from published receipts; and MUST report inaccessible evidence as explicit Unknown Coverage. No scan proves host cleanliness. |
+| `MB-SAFE-004` | `decided` | Key-custody boundaries MUST fail closed before private-key access on any schema, invariant, peer-credential, code-signing, namespace, expiry, or audit-log failure. Network observation MUST default to shadow-only; guarded enforcement MUST require an explicit root-owned protect-list and fsync-before-control journal intent, NEVER an autonomous classifier decision. |
+| `MB-SAFE-005` | `decided` | Published specifications, conformance suites, and tooling registries MUST adhere to public-by-default hygiene: zero external employer/client names, zero personal usernames or home paths, zero secrets or tokens, and zero legacy brand names. Scratch, caches, and build artifacts MUST live under `/tmp` or `TMPDIR`. |
+| `MB-SAFE-006` | `decided` | Source compilation, race-enabled unit tests, signed commits, installed binaries, live PIDs, and end-to-end runtime checks are distinct epistemic claims and MUST NOT be substituted for one another. Headless SSH runs blocked by macOS Keychain GUI restrictions (`errSecInteractionNotAllowed`) MUST be reported candidly as unverified rather than simulated. |
+| `MB-SAFE-007` | `decided` | Every derived `SPEC-*` grounded on `AXIOM-001` MUST be clean-room reconstructible across 6 deterministic sections, MUST tag each rule `decided` or `open` (failing closed on `open`), and MUST pair with an executable `CONF-*` conformance suite and dual-pinned `tooling` registry entries. |
+
+---
+
+## 3. Normative Specifications (RFC 2119 / RFC 8174)
+
+### SPEC-001: Declarative application firewall and shadow observation
+
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r2` (`rev_7q56l62qqjtft5oi45z6v4blvi`)
+
+# SPEC-001: Declarative Application Firewall and Shadow Observation
+
+## 1. Abstract, Scope & Non-Goals
+
+This specification defines the normative clean-room contract for declarative macOS Application Layer Firewall (ALF) configuration, rollback-safe apply via a privileged root helper boundary, and unprivileged shadow-only observation (`mac-firewall`, `internal/security/firewall`, `internal/security/firewallwatch`, and `internal/maccore` firewall service).
+
+- **Maturity:** `vectors` (unit, fixture, and `-race` coverage on declarative planning/rollback and watch collectors/storage; full refusal-code matrix and independent dual implementation remain open).
+- **Normative Keywords:** `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, `MAY` follow RFC 2119 and RFC 8174.
+
+### Non-Goals & Abstract Out-of-Scope Subsystem Boundaries
+- **External Tunnel / VPN Provider (out of scope):** Packet-tunnel lifecycle, routing tables, and live VPN/TUN tests are external subsystems. `mac-firewall` MUST NOT alter VPN/TUN interfaces or live PF packet-filter rules on an interactive primary workstation.
+- **External Agent Runtime / Seat Provider (out of scope):** Supervised agent sessions, seat confinement, and external alert/chat delivery (for example, Haligward Sanctuary or room posters) are out of scope; `mac-firewall watch` writes local private state and emits digests only when explicitly invoked.
+- **External SSO / Identity & Grant Provider (out of scope):** Federated identity and remote grant verification are out of scope; local privilege authorization uses OS kernel UID/socket ownership, root-owned trusted paths, and Apple code-signing anchors.
+- **Autonomous Classifier Enforcement (non-goal):** Embedding/kNN model outputs are strictly advisory; classifiers MUST NOT mutate ALF, PF, or netfilter enforcement state.
+
+## 2. Terminology & Numbered Rule Inventory
+
+- **Loosening Step:** Any firewall mutation that widens inbound/outbound access (`block_all=off`, `stealth=off`, `allow_signed_builtin=on`, `allow_signed_downloaded=on`, `app_add_allow`, `app_allow`, `app_remove` of a blocked app).
+- **Shadow Observation:** Unprivileged, read-only collection and local classification of ALF, `nettop`, and optional netfilter events without mutating host firewall policy.
+
+| Rule ID | State | Normative Requirement |
+| --- | --- | --- |
+| `MB-FW-001` | `decided` | `apply` MUST validate the complete configuration and plan, REQUIRE explicit `--apply`, write an `apply_intent` audit entry before the first mutation, verify post-apply readback and allowed-app code-signing identity, and roll back started steps in reverse on failure while NEVER disabling global ALF. |
+| `MB-FW-002` | `decided` | Every loosening app step (`app_add_allow`, `app_allow`) MUST verify Apple generic code-signing validity (`codesign --verify -R=anchor apple generic`) and non-empty `Identifier` + `TeamIdentifier` both at plan time and immediately after apply. |
+| `MB-FW-003` | `decided` | `watch` MUST remain strictly shadow-only (`mode: "shadow"`), persist private caller-owned (`0700`/`0600`) state, sanitize/redact raw IPs and control bytes in templates, and explicitly track dropped lines, monotonic wall-clock holds, unrecognized ALF shapes, slow ops, and write refusals. |
+| `MB-FW-004` | `decided` | Model/kNN classifier outputs MUST remain advisory only and MUST fail closed to `decide` (`novel` or `classifier_unavailable`) rather than suppressing anomalies. |
+| `MB-FW-005` | `decided` | `watch repair` MUST require the watcher to be stopped (exclusive `watch.lock`), write originals with `SHA256SUMS` and repaired copies to a fresh external `--out` directory, and exit `0` only when post-repair `OpenStore` + disposable startup verify cleanly with zero `retained_unsafe` findings. |
+| `MB-FW-006` | `open` | Independent second implementation and 100% negative refusal-code vector parity remain open; implementations MUST fail closed on unknown ALF/config/journal constructs. |
+
+## 3. State Machine, Three-Valued Verdict Semantics & Data Model
+
+- **Verdict Semantics:**
+  - `Admit`: Input config, peer authority, signatures, and invariants validated; plan or observation proceeds.
+  - `Refuse`: Any schema, ownership, symlink, signing, busy-lock, or audit-intent check fails; zero host mutations occur.
+  - `Close`: Terminate bounded request/child process on deadline/overflow, or record explicit coverage gap (`coverage_evicted`, `stall`, `legacy_unknown`, `not_running`, `write_refused`, `write_failed`).
+
+### Declarative Firewall Apply FSM
+| State / Step | Guard / Rule | Next State | Refusal / Failure |
+| --- | --- | --- | --- |
+| `LoadConfig` | Regular file, caller UID, `perm & 0022 == 0`, `<= 65536 B`, strict JSON | `Observe` | `refused` (exit `1`) |
+| `Observe` | Exact parse of `socketfilterfw` (5 flags) + `launchctl` | `Plan` | `refused` (fail closed on unknown output) |
+| `Plan` | `apps <= 256`, non-symlink existing paths, loosening apps pass `VerifySigned` | `planned` / `no_change` | `refused` (zero mutations) |
+| `BeforeMutation` | Helper persists `apply_intent` to root-owned `audit.jsonl` (`0644`, `Nlink==1`) | `ExecuteSteps` | `refused` (zero mutations) |
+| `ExecuteSteps` | Sequential allowlisted `ExecRunner` argv; `--setglobalstate` allows ONLY `"on"` | `Readback` | `Rollback` |
+| `Readback` | Re-`Observe` produces 0 residual plan steps AND `reverifyAllowed` matches `Identifier`+`TeamID` | `applied` | `Rollback` |
+| `Rollback` | Independent `context.WithoutCancel` (`RollbackTimeout = 2m`); reverse `Undo` (never `global_on`) | `rolled_back` if `State.comparable()` matches `Before`, else `rollback_failed` + `Drift` | exit `1` |
+| `EnforceOn` | Triggered every `5m` iff `managed.json` exists; re-enables global ALF if off | `enforced` | Logged to `audit.jsonl` |
+
+**Outcomes:** `"status"`, `"planned"`, `"no_change"`, `"applied"`, `"refused"`, `"rolled_back"`, `"rollback_failed"`, `"enforced"`.
+**Step Kinds:** `"global_on"`, `"stealth"`, `"block_all"`, `"allow_signed_builtin"`, `"allow_signed_downloaded"`, `"app_add_allow"`, `"app_add_block"`, `"app_allow"`, `"app_block"`, `"app_remove"`, `"service_disable"`, `"service_stop"`.
+
+## 4. Wire / CLI / Config / Registry Contract & Deterministic Refusal Codes
+
+### CLI Surface & Exit Codes
+- Exit codes: `0` success, `1` operational error / refusal / rollback, `2` usage / bad flag / missing required arg.
+- Root-helper-backed subcommands (UNIX socket to `mac-infra-core`, max req `256 KiB`, max `16` conns, `10s` read/write timeouts, `30s` queue timeout -> busy refusal `"firewall busy: another firewall operation is running; retry"`):
+  - `mac-firewall status [--json]` (rejects `--config`, `--apply`; exits `1` if `ListenerError != ""`).
+  - `mac-firewall plan [--config PATH] [--json]` (dry-run; rejects `--apply`).
+  - `mac-firewall apply [--config PATH] [--apply] [--json]` (without `--apply`, executes `plan` dry-run).
+  - `mac-firewall init-config [--config PATH]` (default `~/.config/mac-infra/firewall.json`; creates dir `0700`, file `O_CREAT|O_EXCL` `0600`, `apps.mode="listed"`).
+- Shadow watch subcommands (`watch`):
+  - `watch run --config PATH` (foreground, traps `SIGINT`/`SIGTERM`).
+  - `watch digest --config PATH --since DURATION [--json [--split]]` (`--split` requires `--json`; positive Go duration).
+  - `watch status --config PATH [--json]`
+  - `watch classify --config PATH --fixtures FILE [--json]`
+  - `watch repair --config PATH --out DIR` (exits `0` iff `Opens && Starts && StartCheckError == "" && len(RetainedUnsafe) == 0`).
+
+### Closed Declarative Config (`mac-infra.firewall/v1`)
+- Exact JSON keys (`DisallowUnknownFields()`, single object, `<= 65536 B`): `schema` (`"mac-infra.firewall/v1"`), optional `*bool` `stealth`, `block_all`, `allow_signed_builtin`, `allow_signed_downloaded` (`nil` = unmanaged; NO global disable field), `apps: {mode: "listed"|"exact", allow: []string, block: []string}` (`len(allow)+len(block) <= 256`, clean abs non-symlink paths `<= 1024 B`, no duplicates), `services: {disable: []string}` (allowlist: `apache` -> `org.apache.httpd`).
+- Closed `ExecRunner` allowlist (`20s` timeout, `1 MiB` stdout cap, `WaitDelay = 1s`): `/usr/libexec/ApplicationFirewall/socketfilterfw`, `/bin/launchctl`, `/usr/bin/codesign`, `/usr/bin/plutil`, `/usr/sbin/lsof`.
+
+### Closed Watch Config (`mac-infra.firewall-watch/v1`) & Storage Contract
+- Required keys (zero implicit defaults, caller-owned regular file `perm & 0022 == 0`, `<= 65536 B`): `schema`, `state_dir` (clean abs `0700` non-symlink), `max_entries` (`1..100000`), `retention_days` (`1..3650`), `nettop_interval`, `deny_spike_count` (`>= 1`), `deny_spike_window`, `k` (`>= 1`), `novelty_similarity` (`(0, 1]`), `classifier_timeout`, `llama_server` (abs), `model` (abs), `model_sha256` (64 hex), `labelled_pool` (abs, max `10000` rows), `save_interval`, `signer_failure_ttl`, `max_state_bytes` (`1..1 GiB`), `max_model_bytes` (`1..1 TiB`), `netfilter_source` (`*bool`), `netfilter_journal_dir` (abs).
+- Collectors: ALF (`log stream --style ndjson --info --predicate 'subsystem == "com.apple.ALF.ApplicationFirewall"'`, queue `64`, line limit `64 KiB`, `SampleLimit = 16` masked templates), Nettop (`/usr/bin/nettop -L 1 -n -x -J bytes_out`, async single-flight, `4 MiB` cap, `confirmImage` via `sysctl(kern.proc.pid)` `P_comm`+`P_starttime` + `proc_pidpath` + `csops(CS_OPS_CDHASH=5)`).
+- Signature cache: native `SecStaticCodeCheckValidity` (`kSecCSDoNotValidateExecutable|kSecCSDoNotValidateResources|kSecCSNoNetworkAccess`, provenance `"security-framework-v1"`), requiring `runningCDHash == fileCDHash` (40 lowercase hex).
+- Advisory rules (`noise` | `digest` | `decide`): hard rules (`hard_deny_spike`, `hard_non_allow`, `hard_unsigned_inbound`, `hard_unverified_inbound`) + policy rules (`policy_user_path`, `policy_raw_ip`, `policy_upload_spike`, `policy_exposed_service`, `policy_torrent`, `policy_non_network_app`, `policy_unsigned_outbound`, `policy_unusual_port` `{4444,6667,1337,31337,9001,9050}`, `policy_apple_lan`, `policy_apple_outbound` `{443,80,53,123,5223}`).
+- Classifier IPC: `llama_server --offline --host <state_dir>/llm.sock --embedding --pooling last -m /dev/fd/3` (empty env, SHA-256 + `fstat`-verified model fd, UNIX socket verified via `LOCAL_PEERPID == child.pid`).
+- Durability & refusal markers: `watch.lock` (`LOCK_EX|LOCK_NB` -> `"watcher already running"`), `state.json`, `state-journal.jsonl` (snapshot at `5m` / `500` records / `8 MiB`, `journalMaxTailSpans = 256`), `events-YYYY-MM-DD.jsonl`, `new-events.flag` (`100ms` debounce), `last-write-refusal.json` (`{at, field, kind}` where `kind` in `{"journal","snapshot","write_failed","unknown"}`, cap `32`, loop cap `3`). Shape errors: `errInvalidState` (`"shape"`, `"entry.time_order"`, `"coverage.span_order"`, `"coverage.stall_order"`).
+
+## 5. Honest Threat Model, Security & Access Control Invariants
+
+- **Privilege Boundary:** The root helper daemon (`mac-infra-core`) is the sole privileged execution boundary; installation, LaunchDaemon custody, and ACL changes require an attended owner. `apply` refuses without `audit.jsonl` persistence; root helper checks `O_NOFOLLOW`, root UID, `Nlink == 1`, and ACLs on `/Library/PrivilegedHelperTools/works.relux.mac-infra/firewall/`.
+- **Incomplete Visibility:** Sampled `nettop` bursts and ALF logs omit short-lived flows and kernel-level drops; signature verification failures MUST NOT degrade to trusted identity (`noCDHash = "none"`).
+- **Privacy & Redaction:** `Sanitize` replaces invalid UTF-8 (`U+FFFD`), IPv4/IPv6 literals with `[ip]`, control chars with spaces, truncates UTF-8-safely to `1024 B`; public health exposes ONLY `unrecognized-fw-template-1..N`.
+- **Same-UID Limit:** Unprivileged watch state protects against group/world tampering (`0700`/`0600`) but cannot defend against a compromised process running under the same UID.
+
+## 6. Conformance Matrix, Vector Suites & Mutation/Race Gates
+
+- **Executable Conformance Suite:** `CONF-001` (`internal/security/firewall/firewall_test.go`, `internal/maccore/firewall_service_test.go`, `internal/security/firewallwatch/*_test.go`, `cmd/mac-firewall/{main,watch}_test.go`; fixtures in `internal/security/firewall/testdata/listapps-host-261017.txt` and `internal/security/firewallwatch/testdata/`).
+- **Runner Tool:** `TOOL-001` (`go vet ./...` and `MAC_KEYVAULT_SKIP_KEYCHAIN=1 go test -race -count=1 ./cmd/mac-firewall ./internal/security/firewall ./internal/security/firewallwatch ./internal/maccore` offloaded to Secondary Verification Host).
+
+| Area | Positive Vectors | Negative / Refusal Vectors | Gate |
+| --- | --- | --- | --- |
+| Declarative Plan & Apply | `TestApplyThenIdempotent`, `TestSeedConfigRoundTrip`, `TestEnforceOn`, `TestStatusParsesRealLsofOutput` | `TestApplyRequiresExplicitFlag`, `TestGroupWritableConfigRefused`, `TestMidApplyFailureRollsBack`, `TestReadbackMismatchRollsBack`, `TestRollbackFailureReportsDrift`, `TestBeforeMutationFailureRefuses`, `TestPlanRefusesMissingAndSymlinkPaths`, `TestAllowedAppReverifiedAfterApply` | `-race`, `go vet` |
+| Helper Boundary | `TestTrustedFirewallStoreWrites`, `TestFirewallEnforcementOnlyWhenManaged` | `TestFirewallServiceRevalidatesRequests`, `TestFirewallApplyFailsClosedWithoutAudit`, `TestFirewallBusyRefusesInsteadOfQueueing`, `TestTrustedFirewallStoreRefusesUntrustedPaths` | `-race`, `go vet` |
+| Watch Collectors & Durability | `TestNettopAsync`, `TestSplit`, `TestJournal`, `TestRepair` | `TestClock`, `TestRefusal`, `TestWriteFailed`, `TestShutdown`, `TestHealthSamplesPrivacy`, `TestUTF8Boundary`, `TestPlainSigner` | `-race`, `go vet` |
+| Live Runtime Bound | Opt-in `MAC_FIREWALL_REAL_MODEL=1` (`TestWatchRealModel`) | Live Interactive Primary Workstation PF/ALF mutation explicitly excluded per `AXIOM-001` (`MB-SAFE-001`) | Attended only |
+
+---
+
+### Netfilter identity, protected enforcement and incident journal
+
+- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r1` (`rev_tgxph5kncbx55vozhwrg626qru`)
+- **Grounded On:** `AXIOM-001`
+- **Supports:** `SPEC-007`
+
+1. Abstract, Scope & Non-Goals
+Govern apps/netfilter, Go control, firewallwatch ingestion and fw-digest. Maintains the owner-approved kill path; excludes autonomous classification-based kills and tunnel testing. Maturity: prose. Acceptance does not certify implementation conformance.
+
+2. Terminology & Numbered Rule Inventory
+MB-NF-001 [decided]: Missing/invalid/untrusted root-owned protect-list MUST disable enforcement and allow flows. Protected flows MUST never be killed, blocked or slowed.
+MB-NF-002 [decided]: PID fallback MUST verify process birth around path lookup and refuse identity on reuse/unknown facts.
+MB-NF-003 [decided]: kill/block MUST fsync journal intent before control, record result and reconcile unmatched extension actions as alarms; classifiers MUST NOT enforce.
+
+3. State Machine, Verdict Semantics & Data Model
+Observe-only -> guarded filtering only with valid protect-list. Blocks expire within 24h and disappear on restart. Flow registry is bounded at 4096; the incident ring is bounded at 10000 entries, 1KiB each. Admit a protected-safe explicit action; Refuse unsafe target or missing journal; Close expired blocks. Admit means validated authority/input; Refuse means no authorized mutation; Close means terminate the bounded request or record incomplete coverage.
+
+4. Wire / CLI / Config / Registry Contract
+Control: authenticated same-team/app-identifier XPC kill/block/unblock/list. protect schema mac-infra.netfilter-protect/v1; exact matcher and reason. Go CLI prints incident/undo text; pending owner reports remain journaled. Digest MUST expose coverage and aggregates, never raw flows in rooms.
+
+5. Threat Model, Security & Access Control
+Same-UID actors cannot be reliably separated by this design. Read-only root sandbox exception broadens signature-read visibility. The bounded hash chain proves only retained-window integrity, not remote attestation. Activation, protect-list writes and incident messaging need their existing explicit authority.
+
+6. Conformance Matrix, Vectors & Race Gates
+Sources: apps/netfilter/Shared/{AppIdentity,Enforcement}.swift, Extension/FilterDataProvider.swift, internal/security/netfilterctl, journal and firewallwatch, local-sysadmin/cmd/fw-digest. Positive: identity and block expiry; negative: reused PID, protected target, writable/symlink protect file, failed intent and tampered journal. Run swift test --scratch-path /tmp/... and Go -race/static gates. Live drop/coexistence are untested here; historical decisions D6-D9 are preserved by this contract. Full refusal-code coverage and independent dual implementation remain open; they MUST NOT be claimed without evidence.
+
+---
+
+### Host health watchdog and heavy-lane admission
+
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r1` (`rev_gb6yknsmo7cgbxhjfnmrjtfkgq`)
+- **Grounded On:** `AXIOM-001`
+
+1. Abstract, Scope & Non-Goals
+Govern local-sysadmin/cmd/host-watch and the separately maintained mac-infra/sysadmin copy. Excludes service restart, process killing and unattended notification tests. Maturity: prose. Acceptance does not certify implementation conformance.
+
+2. Terminology & Numbered Rule Inventory
+MB-HOST-001 [decided]: Observation MUST use bounded probes and MUST NOT stack an outstanding exec probe or notice.
+MB-HOST-002 [decided]: A present exec-degraded flag MUST prevent new heavy lanes without interrupting running work.
+MB-HOST-003 [decided]: Recovery MUST require the configured healthy interval; flag removal after stopping the watchdog is an owner decision.
+
+3. State Machine, Verdict Semantics & Data Model
+Healthy -> degraded on exec-gate/crash/pressure evidence -> recovery after sustained health. State tracks syspolicyd, exec latency, report identity, pending notices and heartbeat. Inaccessible probes mean unknown, never healthy. Admit means validated authority/input; Refuse means no authorized mutation; Close means terminate the bounded request or record incomplete coverage.
+
+4. Wire / CLI / Config / Registry Contract
+Explicit --state-dir, --degraded-flag, report dirs, data volume, interval and destination configuration. --once --dry-run MUST suppress flag writes, notifications and posts. Flag JSON records reason, since and host_watch_pid; consumers use presence as their admission contract.
+
+5. Threat Model, Security & Access Control
+No Keychain reads, sudo, foreign service mutation or broad process kill. A heartbeat proves ticking only. Notice delivery requires independent receipt evidence; audit MUST NOT send messages merely to test delivery.
+
+6. Conformance Matrix, Vectors & Race Gates
+Sources: both host-watch implementations, docs/host-health-degraded-flag.md. Positive: healthy quiet tick, degradation then sustained recovery. Negative: hung probe stacking, duplicate report/notice, missing config and malformed measurements. Run each module with go test -race -count=1 plus go vet. Audit installed PID/birth/path, heartbeat age and flag separately; duplicate copies MUST NOT be presumed equivalent. Full refusal-code coverage and independent dual implementation remain open; they MUST NOT be claimed without evidence.
+
+---
+
+### Read-only security posture, baselines and coverage-aware drift
+
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r1` (`rev_nc6guusfqfekrmarvfl7n4xhoa`)
+- **Grounded On:** `AXIOM-001`
+
+1. Abstract, Scope & Non-Goals
+Govern mac-security collectors and local-sysadmin audit evidence. Excludes remediation, credential discovery and clean-host certification. Maturity: prose. Acceptance does not certify implementation conformance.
+
+2. Terminology & Numbered Rule Inventory
+MB-SEC-001 [decided]: Collectors MUST use fixed read-only command vocabulary, deadlines and output bounds, with no shell or sudo.
+MB-SEC-002 [decided]: Unavailable/root-only evidence MUST remain explicit coverage loss. Non-loopback bind MUST NOT be asserted as proven WAN reachability.
+MB-SEC-003 [decided]: Baselines MUST use private new files and MUST NOT silently replace prior evidence.
+
+3. State Machine, Verdict Semantics & Data Model
+Collect -> ok/partial/unavailable -> sanitized report. Baseline and diff compare persistence metadata and hashes; observation time and scope accompany every verdict. Admit means validated authority/input; Refuse means no authorized mutation; Close means terminate the bounded request or record incomplete coverage.
+
+4. Wire / CLI / Config / Registry Contract
+CLI scan --json, baseline --file NEW_PATH --json, diff --file BASELINE --json. Completed scans may include warnings; usage and operational failures have distinct nonzero exits. An explicit sanitizer MUST remove secrets, auth headers and private URLs before any external/static export.
+
+5. Threat Model, Security & Access Control
+Caller visibility cannot establish root persistence, router forwarding or independent WAN reachability. IOC absence and first-baseline equality MUST NOT imply cleanliness. Raw scan data remains private; board receipts contain coverage and aggregate findings only.
+
+6. Conformance Matrix, Vectors & Race Gates
+Sources: cmd/mac-security; internal/security/{security,observe,posture,persistence,exposure,ssh,ioc}.go; local-sysadmin/audits and UNRESOLVED_QUESTIONS.md. Positive: bounded valid report and baseline drift; negative: timeout, truncation, inaccessible files, malformed listener output and attempted overwrite. Run confined -race and go vet. Audit reports live root/WAN coverage as unverified. Full refusal-code coverage and independent dual implementation remain open; they MUST NOT be claimed without evidence.
+
+---
+
+### Hardware-backed key custody, SSH signer and KEK boundary
+
+- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r1` (`rev_ttywcpg75r5mdblm3zjmf2pfte`)
+- **Grounded On:** `AXIOM-001`
+
+1. Abstract, Scope & Non-Goals
+Govern mac-keyvault, Secure Enclave helper, SSH agent and mac-keyvault-kek. Excludes attended provisioning, ACL changes and production binary rebuilds in this audit. Maturity: prose. Acceptance does not certify implementation conformance.
+
+2. Terminology & Numbered Rule Inventory
+MB-KV-001 [decided]: Key operations MUST validate service/purpose/kind/version and record invariants before private-key use; malformed or ambiguous signer messages MUST be refused.
+MB-KV-002 [decided]: SSH agent MUST enforce pinned keys, peer/socket policy, namespace and expiry; audit failure MUST withhold the signature.
+MB-KV-003 [decided]: KEK release MUST require the bound caller identity and hardened runtime checks; unsupported or forged clients MUST receive no plaintext key.
+
+3. State Machine, Verdict Semantics & Data Model
+Signer: hello -> one response per request -> EOF Close. SSH unlock expires and confirmation follows configured sign/unlock policy. KEK unwrap is a single authenticated socket request. Refuse unknown metadata, usage, key generation or private-operation authority. Admit means validated authority/input; Refuse means no authorized mutation; Close means terminate the bounded request or record incomplete coverage.
+
+4. Wire / CLI / Config / Registry Contract
+Key labels derive from works.relux.mac-keyvault.<kind>.<service>.<purpose>.v<N>; schema-2 records carry policy. signer serve uses JSONL contract 1; duplicate/unknown members and extra documents MUST fail closed. SSH sockets require owned private directories; KEK audit is metadata-only and hash-chained.
+
+5. Threat Model, Security & Access Control
+Nonextractable key custody does not prevent authorized misuse by a compromised admitted caller. Secure Enclave keys are device-bound; user-presence operations remain owner-only. Tests MUST confine Keychain access before initialization and MUST NOT rebuild installed custody binaries.
+
+6. Conformance Matrix, Vectors & Race Gates
+Sources: internal/keyvault, signerclient, keychaingate, kek; pkg/kekclient; scripts/keyvault-test-confined.sh. Positive: fake-backed signing, SSH verification and KEK envelope; negative: duplicate JSON, expired unlock, wrong peer, failed audit and forged record. Run confined go test -race -count=1 and go vet. Real Keychain, Secure Enclave, Touch ID and live KEK release remain deliberately untested without attended authorization. Full refusal-code coverage and independent dual implementation remain open; they MUST NOT be claimed without evidence.
+
+---
+
+### Operational diagnostics, process priority and repository hygiene
+
+- **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `1` · **Revision:** `r1` (`rev_fn3pn4jkzlgtucrbspbjuz6xqy`)
+- **Grounded On:** `AXIOM-001`
+
+1. Abstract, Scope & Non-Goals
+Govern mac-load-profile, prio-audit, suite-audit and workspace evidence lifecycle across both repositories. Excludes live tunnel diagnosis on m1max and automatic scheduling or session restarts. Maturity: prose. Acceptance does not certify implementation conformance.
+
+2. Terminology & Numbered Rule Inventory
+MB-OPS-001 [decided]: Process evidence MUST use PID/parent/birth/cwd/executable facts; it MUST NOT expose argv/env credentials or authorize broad-pattern kills.
+MB-OPS-002 [decided]: suite-audit MUST group nested test binaries under their outer suite and report overlap honestly; compilation-only work remains a visibility limit.
+MB-OPS-003 [decided]: Scratch and test/build caches MUST remain under /tmp or TMPDIR. Before legacy tree removal, valued decisions MUST be promoted to Axiloom and running artifact references checked.
+
+3. State Machine, Verdict Semantics & Data Model
+Audit snapshot -> parsed or refused -> evidence receipt. Priority findings compare selected processes and ancestry with explicit floor; missing ancestry is incomplete evidence. A test result is pass/fail/unverified independently from host health. Admit means validated authority/input; Refuse means no authorized mutation; Close means terminate the bounded request or record incomplete coverage.
+
+4. Wire / CLI / Config / Registry Contract
+prio-audit requires --ps or --input, --names and --min-pri. suite-audit requires --ps or --input. mac-load-profile capture/snapshot/inspect must use an explicit /tmp artifact directory; tunnel commands are reserved for work-mac under AXIOM-001. Existing CLI defaults that create .temp remain a migration finding until separately fixed.
+
+5. Threat Model, Security & Access Control
+Reading a snapshot never grants authority to restart another session. Legacy task records may contain sensitive evidence; relocation MUST preserve private custody and MUST NOT publish raw contents. Global profile/runtime state MUST remain untouched by workspace cleanup.
+
+6. Conformance Matrix, Vectors & Race Gates
+Sources: local-sysadmin/cmd/{prio-audit,suite-audit}, cmd/mac-load-profile, internal/loadprofile and workspace instructions. Positive: valid ancestry and nested suites; negative: malformed snapshots, overlaps and low-priority ancestor. Run local-sysadmin -race and go vet. No live tunnel action forms part of this audit; unresolved default-path migration stays explicit. Full refusal-code coverage and independent dual implementation remain open; they MUST NOT be claimed without evidence.
+
+---
+
+### Retained netfilter digest wire contract and aggregate-only rendering
+
+- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_kyabn4q6s6rpelxfzdgzxwjwoy`)
+- **Grounded On:** `SPEC-002`
+
+1. Abstract, Scope & Non-Goals
+Add an optional retained netfilter section to the existing local split digest and render aggregate-only status in fw-digest. Maturity: prose. Excludes flow-count inference, full code identity, novelty claims, enforcement, service restart and message delivery.
+
+2. Terminology & Numbered Rule Inventory
+MB-DIG-001 [decided]: Producer MUST count retained event rows in an inclusive validated window, MUST separate inbound/outbound/unknown direction, and MUST NOT describe rows as complete flow counts.
+MB-DIG-002 [decided]: Consumer MUST distinguish supported, unsupported and invalid; missing/unknown schema is unsupported, malformed known-schema data is invalid, never verified-empty.
+MB-DIG-003 [decided]: Coverage and journal availability MUST remain independent of event counts and current collection enablement. Renderer MUST expose only validated scalar aggregates and fixed enums, never app/host rows or raw errors.
+MB-DIG-004 [decided]: Existing legacy split fields and text prefix MUST retain their prior semantics. Invalid state MUST refuse before any partial JSON emission.
+
+3. State Machine, Verdict Semantics & Data Model
+Read retained state -> validate -> available or history_absent; independent journal status verified/unavailable/invalid. Admit validated known-schema aggregates; Refuse malformed known-schema input; Close incomplete history as explicit unavailable. Coverage status is covered/partial/unavailable; eviction, stalls, legacy gaps and truncation remain explicit.
+
+4. Wire / CLI / Config / Registry Contract
+mac-firewall watch digest --json --split MUST invoke SplitWithNetfilter. netfilter schema mac-infra.netfilter-digest/v1, basis retained_events. Closed fields: schema,basis,status,reason,collection_status,capabilities,window,per_app,destinations,unsigned_or_adhoc_outbound,odd_ports,known_fp,alarms. Counts, tuple ordering and sums MUST reconcile; duplicate decoded JSON keys, trailing data, invalid integers/UTF-8/windows and unknown members MUST invalidate known-schema sections. Full flow counts, code identity and novelty remain unavailable. Journal failures use fixed reason codes without payload/error text.
+
+5. Threat Model, Security & Access Control
+Retained destination tuples are local private evidence, not an external export. Consumer MUST drop all such rows before rendering. Journal reader MUST verify the retained chain without creating/repairing history. Same-UID storage tampering and incomplete historical collection remain limitations. No secret, credential, internal URL or raw error may enter rendered output; no live enforcement or notice is authorized by generating a digest.
+
+6. Conformance Matrix, Vectors & Race Gates
+Producer fixtures cover exact windows, coverage boundaries, eviction/stall precedence, unavailable/empty journals and chain failures. Consumer tests MUST independently reject duplicate/unknown fields, malformed counts, mismatched aggregates and bad coverage while preserving admitted Unicode locally. Cross-repository fixtures MUST match byte-for-byte and real producer output MUST parse in the consumer. Run Go -race -count=1 plus vet on producer/CLI and consumer. Run a private read-only generation/render smoke without posting; full refusal coverage and live scheduled delivery remain unclaimed.
+
+---
+
