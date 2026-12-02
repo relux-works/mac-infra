@@ -3,18 +3,18 @@
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
   "project_slug": "mac-bastion",
   "project_name": "Mac Bastion",
-  "board_seq": 161,
+  "board_seq": 163,
   "stats": {
-    "total_nodes": 12,
+    "total_nodes": 13,
     "by_type": {
       "axiom": 1,
-      "conformance": 4,
+      "conformance": 5,
       "spec": 7
     },
     "by_state": {
-      "accepted": 12
+      "accepted": 13
     },
-    "support_edges": 12
+    "support_edges": 13
   },
   "nodes": [
     {
@@ -160,6 +160,18 @@
       "rev_id": "rev_ahenflxmjvaipnudbztg3mbu5u",
       "depth": 2,
       "file": "specs/CONF-004.md"
+    },
+    {
+      "key": "CONF-005",
+      "entity_id": "ent_me54h2f7jlzc3cofzzsfqrom44",
+      "type": "conformance",
+      "title": "CONF-005: Keyvault Golden Signer Contract 1, SSH Agent \u0026 KEK-1 Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_6yymcy2k2ozy4yvn4lgzn6wody",
+      "depth": 2,
+      "file": "specs/CONF-005.md"
     }
   ],
   "edges": [
@@ -221,6 +233,11 @@
     {
       "source": "SPEC-004",
       "target": "CONF-004",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-005",
+      "target": "CONF-005",
       "kind": "supports"
     }
   ]

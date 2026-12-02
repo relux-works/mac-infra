@@ -1,0 +1,13 @@
+<!-- axiloom-spec-sync: key=CONF-005 type=conformance state=accepted rev_no=1 rev_id=rev_6yymcy2k2ozy4yvn4lgzn6wody -->
+
+> **Key:** `CONF-005` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_6yymcy2k2ozy4yvn4lgzn6wody`)
+> **Grounded On:** [SPEC-005](./SPEC-005.md)
+
+# CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite
+
+- **Governing Specification:** `SPEC-005` (`MB-KV-001`..`MB-KV-007`)
+- **Runner Tools:** `TOOL-005` (`scripts/keyvault-test-confined.sh`, `MAC_KEYVAULT_SKIP_KEYCHAIN=1 go test -race -count=1 ./cmd/mac-keyvault ./internal/keyvault/...`) and `TOOL-006` (`MAC_KEYVAULT_SKIP_KEYCHAIN=1 go test -race -count=1 ./cmd/mac-keyvault-kek ./internal/keyvault/kek ./pkg/kekclient`)
+- **Golden Wire Corpus:** `internal/keyvault/testdata/signer-v1/` (93 files: `fixture-key.json` + 92 golden request/response fixtures across 15 sessions covering 21/21 declared `StreamErrorCodes` in both directions via `TestSignerGoldenCoversStreamErrorCodes` and `TestSignerStreamCodesEmittedByProduction`).
+- **Positive Suites:** `TestErrorContractRegistryComplete`, `TestValidateRecordPerKind`, `TestRunRecordRoundTrip`, `TestSignerServeGoldenWire`, `TestSignerServePinsGenerationAcrossRotate`, `TestSSHAgentOpenSSHGolden`, `TestRunSSHAgentLifecycle`, `TestConfirmDialogGrantsOnlyExplicitButton`, `TestUnwrapAnswersTheBoundCaller`, `TestCertificateUnwrapConformance`, `TestWrapOpensWithTheKeyAndBindsTheHeader`.
+- **Negative & Refusal Suites:** `TestRecordInvariantsCoverEveryField`, `TestForgedStoredRecordRefusedEverywhere`, `TestParseSignatureStrictness`, `TestStartRefusesForeignContractAndSurfacesStartupErrors`, `TestStartRefusesUnpinnedOrMismatchedGeneration`, `TestStartRefusesHelloBoundToAnotherIdentity`, `TestClientFailsClosedOnUndeclaredErrorCode`, `TestClientRefusesMalformedEnvelopeBeforeReadingOK`, `TestClientRefusesDuplicateMembers`, `TestClientRefusesResultNotBoundToRequestOrHello`, `TestEnclaveInitRefusesWrongPresenceAndNeverFallsBack`, `TestEnclaveSignBindsTheAuthorizedRecord`, `TestSSHAgentClosedProtocol`, `TestSSHAgentWithholdsSignatureWhenAuditFails`, `TestUnwrapRefusesOtherOrInjectableCallers`, `TestPeerRevalidationBeforeAnswer`, `TestCertificateRebindNeverConverts`, `TestUnwrapAnswersNothingWhenTheAuditSyncFails`, `TestAuditChainDetectsEdits`, `TestRefusedAnswersAreCleared`, `TestPreflightSocketBudgetAndSideEffects`.
+- **Explicit Bounds:** Live login-Keychain / Secure Enclave / Touch ID integration tests require an attended GUI session (`MAC_KEYVAULT_SKIP_KEYCHAIN=1` skips them over headless SSH due to `errSecInteractionNotAllowed -25308`).

@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_qk6mny4rva46k55owyofnnyrme`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-005](./CONF-005.md)
 
 # SPEC-005: Hardware-Backed Key Custody, Signer Contract 1, SSH Agent Bridge, and KEK Boundary
 

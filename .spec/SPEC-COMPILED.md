@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `161`
-- **Published Nodes:** `12` (`12` support edges)
+- **Board Sequence (`board_seq`):** `163`
+- **Published Nodes:** `13` (`13` support edges)
 
 ## Table of Contents
 
@@ -21,6 +21,7 @@
   - [`CONF-002` — CONF-002: Netfilter Identity, Protect-List & Incident Journal Conformance Suite](./specs/CONF-002.md) (`accepted`)
   - [`CONF-003` — CONF-003: Host Health Watchdog & Exec-Degraded Flag Conformance Suite](./specs/CONF-003.md) (`accepted`)
   - [`CONF-004` — CONF-004: Read-Only Security Posture, Baselines & Drift Conformance Suite](./specs/CONF-004.md) (`accepted`)
+  - [`CONF-005` — CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite](./specs/CONF-005.md) (`accepted`)
 
 ---
 
@@ -518,6 +519,7 @@ This specification defines the clean-room contract for bounded, read-only macOS 
 
 - **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_qk6mny4rva46k55owyofnnyrme`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-005`
 
 # SPEC-005: Hardware-Backed Key Custody, Signer Contract 1, SSH Agent Bridge, and KEK Boundary
 
@@ -899,6 +901,22 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
   - `internal/security/{security,posture,persistence,exposure,ssh,ioc}_test.go`
 - **Positive Suites:** `TestObserveEvidence`, `TestPostureStrictProtectionStates`, `TestPostureXProtectVersionIsLimitedEvidence`, `TestExposureListenerParserRealLsof`, `TestExposureListenerParserQueueFields`, `TestExposureFirewallStrictStates`, `TestSSHHygieneDeclarationsAndSecretSuppression`, `TestPersistenceDriftAndLostCoverage`, `TestIOCPlantedAndHarmlessControl`, `TestMergeIOCRules`.
 - **Negative & Refusal Suites:** `TestCommandValidation`, `TestRunnerClosedVocabularyAndOutputBound`, `TestPostureUpdatePreferencesDoNotInventDefaults`, `TestSecurityCollectorsFixedCommandsAndAbsentEvidence`, `TestExposureListenerParser`, `TestExposureListenerEmptyAndFailure`, `TestExposurePacketFilterStrictState`, `TestExposureSharingCoverage`, `TestSSHDoesNotExpandPrivateKeyInclude`, `TestSSHUnsafeConfigDirectoryPartial`, `TestBaselinePrivateNoOverwriteAndValidation`, `TestPersistenceSymlinkAndCancellation`, `TestBaselineRejectsAmbiguousMembers`, `TestBaselineRejectsCaseAliases`, `TestMissingSourceUnsafeAncestor`, `TestPersistenceEntryBound`, `TestIOCPluginClosedTarget`.
+
+---
+
+### CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite
+
+- **Key:** `CONF-005` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_6yymcy2k2ozy4yvn4lgzn6wody`)
+- **Grounded On:** `SPEC-005`
+
+# CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite
+
+- **Governing Specification:** `SPEC-005` (`MB-KV-001`..`MB-KV-007`)
+- **Runner Tools:** `TOOL-005` (`scripts/keyvault-test-confined.sh`, `MAC_KEYVAULT_SKIP_KEYCHAIN=1 go test -race -count=1 ./cmd/mac-keyvault ./internal/keyvault/...`) and `TOOL-006` (`MAC_KEYVAULT_SKIP_KEYCHAIN=1 go test -race -count=1 ./cmd/mac-keyvault-kek ./internal/keyvault/kek ./pkg/kekclient`)
+- **Golden Wire Corpus:** `internal/keyvault/testdata/signer-v1/` (93 files: `fixture-key.json` + 92 golden request/response fixtures across 15 sessions covering 21/21 declared `StreamErrorCodes` in both directions via `TestSignerGoldenCoversStreamErrorCodes` and `TestSignerStreamCodesEmittedByProduction`).
+- **Positive Suites:** `TestErrorContractRegistryComplete`, `TestValidateRecordPerKind`, `TestRunRecordRoundTrip`, `TestSignerServeGoldenWire`, `TestSignerServePinsGenerationAcrossRotate`, `TestSSHAgentOpenSSHGolden`, `TestRunSSHAgentLifecycle`, `TestConfirmDialogGrantsOnlyExplicitButton`, `TestUnwrapAnswersTheBoundCaller`, `TestCertificateUnwrapConformance`, `TestWrapOpensWithTheKeyAndBindsTheHeader`.
+- **Negative & Refusal Suites:** `TestRecordInvariantsCoverEveryField`, `TestForgedStoredRecordRefusedEverywhere`, `TestParseSignatureStrictness`, `TestStartRefusesForeignContractAndSurfacesStartupErrors`, `TestStartRefusesUnpinnedOrMismatchedGeneration`, `TestStartRefusesHelloBoundToAnotherIdentity`, `TestClientFailsClosedOnUndeclaredErrorCode`, `TestClientRefusesMalformedEnvelopeBeforeReadingOK`, `TestClientRefusesDuplicateMembers`, `TestClientRefusesResultNotBoundToRequestOrHello`, `TestEnclaveInitRefusesWrongPresenceAndNeverFallsBack`, `TestEnclaveSignBindsTheAuthorizedRecord`, `TestSSHAgentClosedProtocol`, `TestSSHAgentWithholdsSignatureWhenAuditFails`, `TestUnwrapRefusesOtherOrInjectableCallers`, `TestPeerRevalidationBeforeAnswer`, `TestCertificateRebindNeverConverts`, `TestUnwrapAnswersNothingWhenTheAuditSyncFails`, `TestAuditChainDetectsEdits`, `TestRefusedAnswersAreCleared`, `TestPreflightSocketBudgetAndSideEffects`.
+- **Explicit Bounds:** Live login-Keychain / Secure Enclave / Touch ID integration tests require an attended GUI session (`MAC_KEYVAULT_SKIP_KEYCHAIN=1` skips them over headless SSH due to `errSecInteractionNotAllowed -25308`).
 
 ---
 
