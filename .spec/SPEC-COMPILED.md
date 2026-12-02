@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `146`
-- **Published Nodes:** `8` (`4` support edges)
+- **Board Sequence (`board_seq`):** `148`
+- **Published Nodes:** `8` (`5` support edges)
 
 ## Table of Contents
 
@@ -24,7 +24,7 @@
 ### AXIOM-001: Workstation safety, custody and honest operational evidence
 
 - **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Depth:** `0` · **Revision:** `r3` (`rev_ludjkul2yn2gxq3ivhfb7xfcu4`)
-- **Supports:** `SPEC-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`
+- **Supports:** `SPEC-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`, `SPEC-005`
 
 # AXIOM-001: Workstation Safety, Custody, and Honest Operational Evidence
 
@@ -507,7 +507,8 @@ This specification defines the clean-room contract for bounded, read-only macOS 
 
 ### SPEC-005: Hardware-backed key custody, signer contract 1, SSH agent bridge and KEK boundary
 
-- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `0` · **Revision:** `r2` (`rev_lsyopotu5jznumxmbkiyp3mrvi`)
+- **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_qk6mny4rva46k55owyofnnyrme`)
+- **Grounded On:** `AXIOM-001`
 
 # SPEC-005: Hardware-Backed Key Custody, Signer Contract 1, SSH Agent Bridge, and KEK Boundary
 
