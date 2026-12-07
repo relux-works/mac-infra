@@ -11,9 +11,11 @@ import (
 
 // Split buckets and known false-positive groups for `watch digest --split`.
 const (
-	KnownFPNettopRawIP       = "nettop_policy_raw_ip"
-	KnownFPALFUnknownOrAllow = "alf_unknown_or_allow_decide"
-	KnownFPLoopbackSSHKNN    = "loopback_ssh_limactl_knn"
+	KnownFPNettopRawIP              = "nettop_policy_raw_ip"
+	KnownFPALFUnknownOrAllow        = "alf_unknown_or_allow_decide"
+	KnownFPLoopbackSSHKNN           = "loopback_ssh_limactl_knn"
+	KnownFPLinkLocalAppleUSBMuxKNN  = "link_local_apple_usbmuxd_knn"
+	KnownFPLoopbackSignedServiceKNN = "loopback_signed_service_knn"
 )
 
 // SplitRow is one retained event as shown in a split bucket.
@@ -140,7 +142,9 @@ type DigestSplit struct {
 //     blocked or drop (any case), whatever their label;
 //   - known_fp: decide events of a known false-positive cause (nettop rows
 //     decided by policy_raw_ip; ALF rows with verdict unknown or allow;
-//     kNN-decided loopback rows of ssh or limactl);
+//     kNN-decided loopback rows of ssh or limactl; kNN-decided nettop
+//     link-local IPv6 rows of Apple-signed usbmuxd; kNN-decided nettop
+//     loopback rows of tightly allowlisted signed local services);
 //   - needs_review: every other decide event.
 //
 // Events labelled noise or digest that are not denies appear in no bucket.
@@ -153,7 +157,7 @@ func (s *Store) Split(since, asOf time.Time) DigestSplit {
 		KnownFP:     map[string]SplitGroup{},
 		NeedsReview: []SplitRow{},
 	}
-	for _, group := range []string{KnownFPNettopRawIP, KnownFPALFUnknownOrAllow, KnownFPLoopbackSSHKNN} {
+	for _, group := range []string{KnownFPNettopRawIP, KnownFPALFUnknownOrAllow, KnownFPLoopbackSSHKNN, KnownFPLinkLocalAppleUSBMuxKNN, KnownFPLoopbackSignedServiceKNN} {
 		split.KnownFP[group] = SplitGroup{Rows: []SplitRow{}}
 	}
 	for i := range s.State.Events {
@@ -181,6 +185,10 @@ func (s *Store) Split(since, asOf time.Time) DigestSplit {
 			split.addKnownFP(KnownFPALFUnknownOrAllow, row)
 		case row.Reason == "knn" && e.RemoteClass == "loopback" && (appBase(e.App) == "ssh" || appBase(e.App) == "limactl"):
 			split.addKnownFP(KnownFPLoopbackSSHKNN, row)
+		case isLinkLocalAppleUSBMuxKNN(e, row.Reason):
+			split.addKnownFP(KnownFPLinkLocalAppleUSBMuxKNN, row)
+		case isLoopbackSignedServiceKNN(e, row.Reason):
+			split.addKnownFP(KnownFPLoopbackSignedServiceKNN, row)
 		default:
 			split.NeedsReview = append(split.NeedsReview, row)
 		}
@@ -424,3 +432,63 @@ func denyVerdict(verdict string) bool {
 }
 
 func appBase(app string) string { return filepath.Base(app) }
+
+func isSafeCleanPath(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p
+}
+
+func isLoopbackBucket(bucket string) bool {
+	return bucket == "" || bucket == "127.0.0.0/24" || bucket == "::/64"
+}
+
+func isAppleUSBMuxPath(p string) bool {
+	if !isSafeCleanPath(p) {
+		return false
+	}
+	return p == "/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/Resources/usbmuxd" ||
+		p == "/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/Resources/usbmuxd"
+}
+
+func isLinkLocalAppleUSBMuxKNN(e Event, reason string) bool {
+	if e.Source != "nettop" || e.Verdict != "observed" || reason != "knn" {
+		return false
+	}
+	if e.RemoteClass != "lan" || e.Bucket != "fe80::/64" {
+		return false
+	}
+	if appBase(e.App) != "usbmuxd" || e.Signer != "Apple" {
+		return false
+	}
+	return e.Path == "" || isAppleUSBMuxPath(e.Path)
+}
+
+func isLoopbackSignedServiceKNN(e Event, reason string) bool {
+	if e.Source != "nettop" || e.Verdict != "observed" || reason != "knn" {
+		return false
+	}
+	if e.RemoteClass != "loopback" || !isLoopbackBucket(e.Bucket) {
+		return false
+	}
+	switch appBase(e.App) {
+	case "com.adguard.mac":
+		if e.Signer != "Developer ID: Adguard Software Limited (TC3Q7MAJXF)" {
+			return false
+		}
+		if e.Path == "" {
+			return true
+		}
+		return isSafeCleanPath(e.Path) &&
+			((strings.HasPrefix(e.Path, "/Library/SystemExtensions/") && strings.Contains(e.Path, "/com.adguard.mac.")) ||
+				strings.HasPrefix(e.Path, "/Applications/Adguard.app/"))
+	case "language_server":
+		if e.Signer != "Developer ID: Google LLC (EQHXZ8M8AV)" {
+			return false
+		}
+		if e.Path == "" {
+			return true
+		}
+		return isSafeCleanPath(e.Path) && strings.HasPrefix(e.Path, "/Applications/Antigravity.app/")
+	default:
+		return false
+	}
+}

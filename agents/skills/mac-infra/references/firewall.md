@@ -258,9 +258,12 @@ save.
 in the window into at most one bucket, precedence first:
 `real_deny` holds every non-nettop event whose verdict is deny, denied, block,
 blocked or drop (any case), whatever its label; `known_fp` holds `decide`
-events of three known false-positive causes (`nettop_policy_raw_ip`,
-`alf_unknown_or_allow_decide`, and `loopback_ssh_limactl_knn` for kNN-decided
-loopback rows of ssh or limactl), each with a count and its rows;
+events of five known false-positive causes (`nettop_policy_raw_ip`,
+`alf_unknown_or_allow_decide`, `loopback_ssh_limactl_knn` for kNN-decided
+loopback rows of ssh or limactl, `link_local_apple_usbmuxd_knn` for kNN-decided
+`nettop` `fe80::/64` link-local rows of Apple-signed `usbmuxd`, and
+`loopback_signed_service_knn` for kNN-decided `nettop` loopback rows of tightly
+allowlisted signed local services), each with a count and its rows;
 `needs_review` holds every other `decide` event. Noise and digest events that
 are not denies appear in no bucket. The output also carries `health` (the
 `status` report) and `window`: since, as_of, first/last event time, event

@@ -221,13 +221,95 @@ func TestSplitEmptyJSON(t *testing.T) {
 		}
 	}
 	fp := decoded["known_fp"].(map[string]any)
-	for _, group := range []string{KnownFPNettopRawIP, KnownFPALFUnknownOrAllow, KnownFPLoopbackSSHKNN} {
+	for _, group := range []string{KnownFPNettopRawIP, KnownFPALFUnknownOrAllow, KnownFPLoopbackSSHKNN, KnownFPLinkLocalAppleUSBMuxKNN, KnownFPLoopbackSignedServiceKNN} {
 		if rows, ok := fp[group].(map[string]any)["rows"].([]any); !ok || rows == nil {
 			t.Fatalf("known_fp %s rows not an array: %s", group, data)
 		}
 	}
 	if decoded["health"].(map[string]any)["mode"] != "shadow" {
 		t.Fatalf("health mode missing: %s", data)
+	}
+}
+
+// Local and link-local kNN false-positive buckets are strictly scoped by
+// source, verdict, reason, remote class, bucket, verified signer and path.
+// External/non-loopback flows, unsigned or foreign-signed binaries, non-kNN
+// policy decisions, non-nettop sources, path traversals and deny verdicts must
+// still escalate to needs_review or real_deny.
+func TestSplitLocalAndLinkLocalSignedKNN(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	knn := map[string]any{"kind": "knn", "neighbours": []any{}}
+	adguardSigner := "Developer ID: Adguard Software Limited (TC3Q7MAJXF)"
+	googleSigner := "Developer ID: Google LLC (EQHXZ8M8AV)"
+	adguardSysExt := "/Library/SystemExtensions/08FDEE4F-2655-45EB-8CC2-630B7ECB9802/com.adguard.mac.adguard.network-extension.systemextension/Contents/MacOS/com.adguard.mac.adguard.network-extension"
+	usbmuxLibApple := "/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/Resources/usbmuxd"
+	usbmuxSystem := "/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/Resources/usbmuxd"
+	langServerPath := "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+
+	mk := func(min int, source, app, signer, verdict, remote, bucket, path, label string, reason any) Event {
+		return Event{
+			TS: now.Add(time.Duration(min) * time.Minute), Source: source, App: app,
+			Signer: signer, Verdict: verdict, RemoteClass: remote, Bucket: bucket,
+			Path: path, Counts: 1, Label: label, Reason: reason, Mode: "shadow",
+		}
+	}
+
+	s := &Store{State: State{Events: []Event{
+		// Positive cases: link_local_apple_usbmuxd_knn (3)
+		mk(-50, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),
+		mk(-49, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", usbmuxSystem, "decide", knn),
+		mk(-48, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", "", "decide", knn),
+
+		// Positive cases: loopback_signed_service_knn (5)
+		mk(-47, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "127.0.0.0/24", adguardSysExt, "decide", knn),
+		mk(-46, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "::/64", "/Applications/Adguard.app/Contents/MacOS/Adguard", "decide", knn),
+		mk(-45, "nettop", "language_server", googleSigner, "observed", "loopback", "127.0.0.0/24", langServerPath, "decide", knn),
+		mk(-44, "nettop", "language_server", googleSigner, "observed", "loopback", "::/64", langServerPath, "decide", knn),
+		mk(-43, "nettop", "language_server", googleSigner, "observed", "loopback", "", "", "decide", knn),
+
+		// Negative cases for usbmuxd: MUST stay in needs_review (8)
+		mk(-40, "nettop", "usbmuxd", "Apple", "observed", "lan", "192.168.1.0/24", usbmuxLibApple, "decide", knn),      // RFC1918 LAN, not fe80::/64
+		mk(-39, "nettop", "usbmuxd", "Apple", "observed", "internet", "1.1.1.0/24", usbmuxLibApple, "decide", knn),      // internet
+		mk(-38, "nettop", "usbmuxd", "Apple", "observed", "lan", "", usbmuxLibApple, "decide", knn),                     // missing fe80::/64 bucket
+		mk(-37, "nettop", "usbmuxd", "unsigned", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),         // unsigned
+		mk(-36, "nettop", "usbmuxd", "unknown", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),          // unknown signer
+		mk(-35, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", "/tmp/usbmuxd", "decide", knn),            // untrusted path
+		mk(-34, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", "policy_unusual_port"), // non-kNN policy
+		mk(-33, SourceNetfilter, "usbmuxd", "Apple", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),     // netfilter source
+
+		// Negative cases for com.adguard.mac: MUST stay in needs_review (6)
+		mk(-30, "nettop", "com.adguard.mac", adguardSigner, "observed", "internet", "104.18.20.0/24", adguardSysExt, "decide", knn),         // external internet
+		mk(-29, "nettop", "com.adguard.mac", adguardSigner, "observed", "lan", "192.168.1.0/24", adguardSysExt, "decide", knn),              // non-loopback LAN
+		mk(-28, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "10.0.0.0/24", adguardSysExt, "decide", knn),            // non-loopback bucket
+		mk(-27, "nettop", "com.adguard.mac", "Developer ID: Impostor (ZZZZZZZZZZ)", "observed", "loopback", "127.0.0.0/24", adguardSysExt, "decide", knn), // wrong team
+		mk(-26, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "127.0.0.0/24", "/Library/SystemExtensions/../../tmp/com.adguard.mac.x", "decide", knn), // path traversal
+		mk(-25, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "127.0.0.0/24", adguardSysExt, "decide", "policy_upload_spike"), // non-kNN
+
+		// Negative cases for language_server & unlisted binary: MUST stay in needs_review (6)
+		mk(-20, "nettop", "language_server", googleSigner, "observed", "internet", "142.250.1.0/24", langServerPath, "decide", knn),                     // external internet
+		mk(-19, "nettop", "language_server", googleSigner, "observed", "tailnet", "100.64.0.0/24", langServerPath, "decide", knn),                       // tailnet
+		mk(-18, "nettop", "language_server", "ad-hoc", "observed", "loopback", "127.0.0.0/24", langServerPath, "decide", knn),                           // ad-hoc signer
+		mk(-17, "nettop", "language_server", googleSigner, "observed", "loopback", "127.0.0.0/24", "/Applications/Antigravity.app/../Evil/language_server", "decide", knn), // traversal
+		mk(-16, "nettop", "language_server", googleSigner, "observed", "loopback", "127.0.0.0/24", langServerPath, "decide", "classifier_unavailable"),  // unavailable classifier
+		mk(-15, "nettop", "curl", "Apple", "observed", "loopback", "127.0.0.0/24", "/usr/bin/curl", "decide", knn),                                      // unlisted app
+
+		// Real deny MUST always win over known_fp (1)
+		mk(-10, "alf", "usbmuxd", "Apple", "deny", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),
+	}}}
+
+	split := s.Split(since, now)
+	if len(split.RealDeny) != 1 || split.RealDeny[0].App != "usbmuxd" {
+		t.Fatalf("real_deny = %+v, want 1 usbmuxd deny", split.RealDeny)
+	}
+	if g := split.KnownFP[KnownFPLinkLocalAppleUSBMuxKNN]; g.Count != 3 || len(g.Rows) != 3 {
+		t.Fatalf("%s = %+v, want 3", KnownFPLinkLocalAppleUSBMuxKNN, g)
+	}
+	if g := split.KnownFP[KnownFPLoopbackSignedServiceKNN]; g.Count != 5 || len(g.Rows) != 5 {
+		t.Fatalf("%s = %+v, want 5", KnownFPLoopbackSignedServiceKNN, g)
+	}
+	if len(split.NeedsReview) != 20 {
+		t.Fatalf("needs_review = %d (%+v), want 20 escalated negative cases", len(split.NeedsReview), split.NeedsReview)
 	}
 }
 
