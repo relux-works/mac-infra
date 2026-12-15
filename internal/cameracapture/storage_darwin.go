@@ -683,7 +683,7 @@ func validateSeriesManifest(m *SeriesManifest) error {
 }
 
 func (s *DirStore) readOwnedJSONFromFD(dirFD int, name string, dst any) error {
-	const maxAttempts = 3
+	const maxAttempts = 8
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var st unix.Stat_t
 		if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -691,6 +691,14 @@ func (s *DirStore) readOwnedJSONFromFD(dirFD int, name string, dst any) error {
 				return os.ErrNotExist
 			}
 			return NewError(CodeStorageError, fmt.Sprintf("fstatat %s", name), err)
+		}
+		// On APFS, a concurrent atomic Renameat can briefly expose Nlink==0 at Fstatat;
+		// retry if corroborated by a subsequent inode replacement, never relaxing mode/type/UID.
+		if st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == uint32(os.Getuid()) && st.Mode&0o7777 == 0o600 && st.Nlink == 0 {
+			var curSt unix.Stat_t
+			if curErr := unix.Fstatat(dirFD, name, &curSt, unix.AT_SYMLINK_NOFOLLOW); curErr == nil && (curSt.Dev != st.Dev || curSt.Ino != st.Ino) && attempt+1 < maxAttempts {
+				continue
+			}
 		}
 		// Reject non-regular files (e.g. FIFO, symlink, dir) BEFORE opening so reads never block.
 		if err := checkExactFileCustody(st, name); err != nil {
