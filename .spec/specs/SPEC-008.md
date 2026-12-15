@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_xtxngwgqlvji7dcouzwprcizle`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-008](./CONF-008.md)
 
 # SPEC-008: Local Camera Capture, Retention, and Bounded Frame-Event Hook Contract
 

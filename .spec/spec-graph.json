@@ -1,5 +1,5 @@
 {
-  "board_seq": 258,
+  "board_seq": 260,
   "edges": [
     {
       "kind": "supports",
@@ -80,6 +80,11 @@
       "kind": "supports",
       "source": "SPEC-007",
       "target": "CONF-007"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-008",
+      "target": "CONF-008"
     }
   ],
   "nodes": [
@@ -274,6 +279,18 @@
       "support_state": "supported",
       "title": "CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_l4li2zk25tc52fahk6c2x4qxoa",
+      "file": "specs/CONF-008.md",
+      "key": "CONF-008",
+      "rev_id": "rev_bwktxw3flkpv4qqd4ekqpojzje",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_id": "proj_xqgisz7wvigfq23tcoa52pgrhi",
@@ -282,14 +299,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 16
+      "accepted": 17
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 7,
+      "conformance": 8,
       "spec": 8
     },
-    "support_edges": 16,
-    "total_nodes": 16
+    "support_edges": 17,
+    "total_nodes": 17
   }
 }

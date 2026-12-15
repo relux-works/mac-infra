@@ -1,8 +1,8 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `258`
-- **Published Nodes:** `16` (`16` support edges)
+- **Board Sequence (`board_seq`):** `260`
+- **Published Nodes:** `17` (`17` support edges)
 
 ## Table of Contents
 
@@ -25,6 +25,7 @@
   - [`CONF-005` — CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite](./specs/CONF-005.md) (`accepted`)
   - [`CONF-006` — CONF-006: Diagnostics, Profiling, Cleanup Planning & Policy Journal Conformance Suite](./specs/CONF-006.md) (`accepted`)
   - [`CONF-007` — CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite](./specs/CONF-007.md) (`accepted`)
+  - [`CONF-008` — CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite](./specs/CONF-008.md) (`accepted`)
 
 ---
 
@@ -839,6 +840,7 @@ Loaded span bound: `MaxEntries + journalMaxTailSpans` (`100000 + 256 = 100256`);
 
 - **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_xtxngwgqlvji7dcouzwprcizle`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-008`
 
 # SPEC-008: Local Camera Capture, Retention, and Bounded Frame-Event Hook Contract
 
@@ -1109,6 +1111,28 @@ This specification defines the clean-room normative contract for local macOS cam
   - `internal/security/firewallwatch/netfilter_digest_availability_fixtures_test.go`
   - `cmd/mac-firewall/watch_netfilter_digest_test.go`
 - **Coverage & Refusal Assertions:** Additive legacy split identity (`TestNetfilterDigestAdditiveLegacyProjection`), exact inclusive windows & sum reconciliation, bytewise tuple ordering, coverage eviction precedence (`coverage_evicted > stall > covered > legacy_unknown > not_running`), read-only journal chain verification, closed alarm reasons (`not_found|unreadable|unsafe_path|malformed|chain_invalid`), and room-safe aggregate projection (`room-safe-aggregate`, `room-sensitive-plant`).
+
+---
+
+### CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite
+
+- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_bwktxw3flkpv4qqd4ekqpojzje`)
+- **Grounded On:** `SPEC-008`
+
+# CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite
+
+- **Governing Specification:** `SPEC-008` (`MB-CAM-001`..`MB-CAM-011`)
+- **Runner Tool:** `TOOL-009` (`go vet ./internal/cameracapture ./cmd/mac-camera-capture && go test -race -count=1 -v ./internal/cameracapture ./cmd/mac-camera-capture` executed via tracked-only `git archive` on Secondary Verification Host)
+- **Vector & Suite Paths:**
+  - `internal/cameracapture/devices_test.go`
+  - `internal/cameracapture/storage_test.go`
+  - `internal/cameracapture/capture_test.go`
+  - `internal/cameracapture/diff_test.go`
+  - `internal/cameracapture/hook_test.go`
+  - `internal/cameracapture/series_test.go`
+  - `cmd/mac-camera-capture/main_test.go`
+- **Positive Suites:** `TestParseAVFoundationDevicesVideoCamerasOnly`, `TestSelectCameraByIndexAndUniqueName`, `TestDevicesJSONCommand`, `TestCanonicalTempParentAndOwnedFDs`, `TestAtomicFramePairAndLatestLast`, `TestSnapSerializesWithSeriesLock`, `TestImmutableCrossSeriesFilenames`, `TestSeriesStartVerifiesFirstDetachedCapture`, `TestExposureStabilityPassesSettledPair`, `TestStaticDiffOffByDefault`, `TestStaticDiffGlobalAndTileForcedConfirmAndMaxSkip`, `TestRetentionPrunesOldestPreservingMinRetainAndLatest`, `TestRetentionMinRetainPrecedenceWarns`, `TestReaderDetectsStalePrunedFrame`, `TestMonotonicTicksSkipMissedAndCapByDuration`, `TestProcessGroupKillBeforeReapTerminatesGrandchild`, `TestSeriesStopGracefulTerminalBeforeLockRelease`, `TestSeriesStopIdempotentOnTerminal`, `TestHookSanitizedEnvAllowlistAndJSONPayload`, `TestHookCoalesceMaxOneInFlightOnePending`, `TestHookTimeoutKillsProcessGroupAndBoundsDrain`.
+- **Negative & Refusal Suites:** `TestRefuseScreenCaptureDevice`, `TestRefuseAudioOnlyDevice`, `TestRefuseAmbiguousAndMissingDevice`, `TestRefuseCameraPermissionDeniedTCC`, `TestRefuseOutDirSymlinkAndUserSymlinkAncestor`, `TestRefuseDangerousRootAndLoosePermissions`, `TestRefuseControlSocketPathTooLong`, `TestRefuseAllBlackOrUnstableExposure`, `TestRefuseFormatMismatch`, `TestRefuseInvalidMinDiffAndMaxSkipBounds`, `TestRefuseMaxFramesLessThanMinRetain`, `TestStrictMaxBytesRefusesOverflow`, `TestSeriesLockNotInheritedByChildren`, `TestSeriesStopRefusesSuccessorMismatch`, `TestSeriesStopReportsUncertainCleanupOnAbruptDeath`, `TestRefuseUnboundedOrInvalidDurationAndInterval`, `TestHookRefusesRelativeOrMissingExecutable`, `TestHookNoShellMetacharInterpretation`, `TestZeroExternalRuntimeImports`.
 
 ---
 
