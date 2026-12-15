@@ -179,7 +179,7 @@ func TestAtomicFramePairAndLatestLast(t *testing.T) {
 	full := encodeJPEG(t, makeSolidImage(64, 48, color.RGBA{R: 120, G: 80, B: 40, A: 255}), 85)
 	prev := encodeJPEG(t, makeSolidImage(32, 24, color.RGBA{R: 120, G: 80, B: 40, A: 255}), 85)
 	sid, _ := GenerateID("s", time.Now().UTC())
-	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), full, prev, LatestManifest{Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24})
+	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, full, prev, LatestManifest{Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24})
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -217,15 +217,15 @@ func TestImmutableExclusiveCrossSeriesFilenames(t *testing.T) {
 	if sid1 == sid2 {
 		t.Fatal("generated colliding series IDs")
 	}
-	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatal(err)
 	}
 	// Attempting to republish identical (sid1, 1) must fail closed via exclusive Linkat (EEXIST).
-	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, jpg, jpg, LatestManifest{Device: "Cam"}); err == nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err == nil {
 		t.Fatal("expected exclusive Linkat EEXIST refusal on duplicate (series_id, seq)")
 	}
 	// Distinct sid2 with seq=1 succeeds without overwriting sid1.
-	if _, err := store.PlanAndPublishFramePair(ret, sid2, 1, now.Add(time.Second), jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid2, 1, now.Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatalf("sid2 publish failed: %v", err)
 	}
 }
@@ -247,7 +247,7 @@ func TestReconcileOrphansAndHalfPairsUnderLock(t *testing.T) {
 	sid := "s-20261216T100000Z-0123456789abcdef"
 
 	// Publish committed seq=1.
-	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, t0, jpg, jpg, LatestManifest{Device: "Cam"})
+	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, t0, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,33 +322,109 @@ func TestReconcilePreservesFramesOnCorruptLatestJSON(t *testing.T) {
 	}
 	jpg := encodeJPEG(t, makeSolidImage(32, 32, color.RGBA{R: 70, G: 80, B: 90, A: 255}), 85)
 	sid := "s-20261216T100000Z-0123456789abcdef"
-	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), jpg, jpg, LatestManifest{Device: "Cam"})
+	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := store.PlanAndPublishFramePair(ret, sid, 2, time.Now().UTC().Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Corrupt latest.json -> Reconcile MUST fail closed and NEVER delete committed frames!
+	// Verify ErrorCodeOf(nil) == "" so negative assertions can never falsely pass on nil!
+	if got := ErrorCodeOf(nil); got != "" {
+		t.Fatalf("ErrorCodeOf(nil) = %q, want empty", got)
+	}
+
+	// 1. Corrupt JSON latest.json -> Reconcile MUST fail closed with storage_error/1 and preserve frames!
 	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), []byte("{not-valid-json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
-		t.Fatalf("corrupt latest.json got %v, want storage_error", err)
+	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
+		t.Fatalf("corrupt latest.json got %v, want storage_error/1", err)
 	}
-	for _, kept := range []string{p1.Latest.FullPath, p1.Latest.PreviewPath} {
+	for _, kept := range []string{p1.Latest.FullPath, p1.Latest.PreviewPath, p2.Latest.FullPath, p2.Latest.PreviewPath} {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Fatalf("corrupt latest.json recovery destroyed committed frame %s: %v", kept, err)
 		}
 	}
 
-	// Valid JSON but missing required schema/identity fields -> MUST also fail closed & preserve frames.
+	// 2. Valid JSON but missing required schema/identity fields -> MUST fail closed & preserve frames.
 	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), []byte(`{"schema":"wrong","series_id":"","seq":0}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
-		t.Fatalf("invalid-schema latest.json got %v, want storage_error", err)
+	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
+		t.Fatalf("invalid-schema latest.json got %v, want storage_error/1", err)
 	}
-	if _, err := os.Lstat(p1.Latest.FullPath); err != nil {
+	if _, err := os.Lstat(p2.Latest.FullPath); err != nil {
 		t.Fatalf("invalid-schema latest.json destroyed committed frame: %v", err)
+	}
+
+	// 3. Inconsistent latest.json (seq=1 pointing at seq=2's paths) + publish-intent for seq=2:
+	// MUST fail closed and NEVER roll back committed seq=2!
+	inconsistentLatest := p1.Latest
+	inconsistentLatest.FullPath = p2.Latest.FullPath
+	inconsistentLatest.PreviewPath = p2.Latest.PreviewPath
+	badLatBytes, _ := json.Marshal(inconsistentLatest)
+	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), badLatBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	intent2Bytes, _ := json.Marshal(publishIntent{
+		SeriesID:    sid,
+		Seq:         2,
+		FullName:    filepath.Base(p2.Latest.FullPath),
+		PreviewName: filepath.Base(p2.Latest.PreviewPath),
+	})
+	intentPath := filepath.Join(store.OutDir, ".tmp", publishIntentName)
+	if err := os.WriteFile(intentPath, intent2Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
+		t.Fatalf("inconsistent latest.json paths got %v, want storage_error/1", err)
+	}
+	for _, kept := range []string{p1.Latest.FullPath, p2.Latest.FullPath, intentPath} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("inconsistent latest.json destroyed committed artifact %s: %v", kept, err)
+		}
+	}
+
+	// 4. Valid latest.json (seq=2), but inconsistent publish-intent.json (filename/identity mismatch
+	// or prune_pairs targeting committed latest) -> MUST fail closed and preserve ALL frames!
+	goodLatBytes, _ := json.Marshal(p2.Latest)
+	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), goodLatBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badIntentBytes, _ := json.Marshal(publishIntent{
+		SeriesID:    sid,
+		Seq:         2,
+		FullName:    filepath.Base(p2.Latest.FullPath),
+		PreviewName: filepath.Base(p2.Latest.PreviewPath),
+		PrunePairs: []prunePairRef{{
+			FullName:    filepath.Base(p2.Latest.FullPath),
+			PreviewName: filepath.Base(p2.Latest.PreviewPath),
+		}},
+	})
+	if err := os.WriteFile(intentPath, badIntentBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
+		t.Fatalf("inconsistent publish-intent targeting latest got %v, want storage_error/1", err)
+	}
+	if _, err := os.Lstat(p2.Latest.FullPath); err != nil {
+		t.Fatalf("inconsistent intent destroyed latest frame: %v", err)
+	}
+	_ = os.Remove(intentPath)
+
+	// 5. Tightened retention on Reconcile MUST NOT delete committed frames before capture
+	// (preventing stale retained_count/bytes in latest.json if enumeration fails).
+	tight := RetentionConfig{MaxFrames: 1, MaxBytes: MinMaxBytes, MinRetain: 1}
+	if err := store.Reconcile(tight); err != nil {
+		t.Fatalf("Reconcile with tightened policy: %v", err)
+	}
+	for _, kept := range []string{p1.Latest.FullPath, p2.Latest.FullPath} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("Reconcile pruned committed frame %s prematurely before capture: %v", kept, err)
+		}
 	}
 }
 
@@ -371,11 +447,11 @@ func TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedP
 	tB := time.Date(2026, 12, 16, 10, 0, 1, 0, time.UTC)
 
 	// Series A commits seq 1 and seq 2, but series.json has stale last_seq=1.
-	pA1, err := store.PlanAndPublishFramePair(ret, sidA, 1, tA, jpg, jpg, LatestManifest{Device: "Cam"})
+	pA1, err := store.PlanAndPublishFramePair(ret, sidA, 1, tA, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pA2, err := store.PlanAndPublishFramePair(ret, sidA, 2, tA.Add(time.Millisecond), jpg, jpg, LatestManifest{Device: "Cam"})
+	pA2, err := store.PlanAndPublishFramePair(ret, sidA, 2, tA.Add(time.Millisecond), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +464,7 @@ func TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedP
 		t.Fatal(err)
 	}
 	// Later Snap B commits latest.json -> B:1.
-	pB1, err := store.PlanAndPublishFramePair(ret, sidB, 1, tB, jpg, jpg, LatestManifest{Device: "Cam"})
+	pB1, err := store.PlanAndPublishFramePair(ret, sidB, 1, tB, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,15 +598,15 @@ func TestRetentionPrunesOldestChronologicallyAcrossSeries(t *testing.T) {
 	tNew := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 
 	// Older series with high seq=99, then newer series with seq=1 and seq=2.
-	pOld, err := store.PlanAndPublishFramePair(ret, oldSID, 99, tOld, jpg, jpg, LatestManifest{Device: "Cam"})
+	pOld, err := store.PlanAndPublishFramePair(ret, oldSID, 99, tOld, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pNew1, err := store.PlanAndPublishFramePair(ret, newSID, 1, tNew, jpg, jpg, LatestManifest{Device: "Cam"})
+	pNew1, err := store.PlanAndPublishFramePair(ret, newSID, 1, tNew, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pNew2, err := store.PlanAndPublishFramePair(ret, newSID, 2, tNew.Add(time.Second), jpg, jpg, LatestManifest{Device: "Cam"})
+	pNew2, err := store.PlanAndPublishFramePair(ret, newSID, 2, tNew.Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,7 +643,7 @@ func TestRetentionMinRetainPrecedenceWarns(t *testing.T) {
 	var last PublishResult
 	for seq := int64(1); seq <= 4; seq++ {
 		var err error
-		last, err = store.PlanAndPublishFramePair(ret, sid, seq, now.Add(time.Duration(seq)*time.Second), jpg, jpg, LatestManifest{Device: "Cam"})
+		last, err = store.PlanAndPublishFramePair(ret, sid, seq, now.Add(time.Duration(seq)*time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 		if err != nil {
 			t.Fatalf("seq %d: %v", seq, err)
 		}
@@ -577,6 +653,23 @@ func TestRetentionMinRetainPrecedenceWarns(t *testing.T) {
 	}
 	if last.Warning != RetentionWarningMinRetainExceedsMaxBytes || last.Latest.RetentionWarning != RetentionWarningMinRetainExceedsMaxBytes {
 		t.Fatalf("expected %s warning, got %q / %q", RetentionWarningMinRetainExceedsMaxBytes, last.Warning, last.Latest.RetentionWarning)
+	}
+
+	// Clock rollback test: incoming pair sorts BEFORE two existing newer pairs with min_retain=2.
+	// Union {incoming} U {newest 2 global} MUST ALL be protected (zero deletions of newest 2)!
+	tFuture1 := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	tFuture2 := time.Date(2027, 1, 1, 10, 0, 1, 0, time.UTC)
+	tRollback := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	existing := []framePair{
+		{seriesID: "s-20270101T100000Z-0000000000000001", seq: 1, idTime: tFuture1, fullBytes: 3000, previewBytes: 3000, hasFull: true, hasPreview: true},
+		{seriesID: "s-20270101T100001Z-0000000000000002", seq: 1, idTime: tFuture2, fullBytes: 3000, previewBytes: 3000, hasFull: true, hasPreview: true},
+	}
+	incoming := framePair{
+		seriesID: "s-20260101T100000Z-0000000000000003", seq: 1, idTime: tRollback, fullBytes: 3000, previewBytes: 3000, hasFull: true, hasPreview: true,
+	}
+	rbPlan := planRetention(existing, &incoming, RetentionConfig{MaxFrames: 5, MaxBytes: MinMaxBytes, MinRetain: 2}, incoming.seriesID, incoming.seq)
+	if len(rbPlan.toDelete) != 0 || rbPlan.retainedCount != 3 {
+		t.Fatalf("clock rollback pruned newest global min_retain pair: toDelete=%+v retained=%d", rbPlan.toDelete, rbPlan.retainedCount)
 	}
 }
 
@@ -606,7 +699,7 @@ func TestStrictMaxBytesRefusesBeforePublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid := "s-20261216T100000Z-0000000000000004"
-	_, err = store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), jpg, jpg, LatestManifest{Device: "Cam"})
+	_, err = store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if ErrorCodeOf(err) != CodeMaxBytesExceeded || ExitCodeOf(err) != 1 {
 		t.Fatalf("strict overflow got %v, want max_bytes_exceeded/1", err)
 	}
@@ -631,14 +724,14 @@ func TestReaderDetectsStalePrunedFrameRelativeToSeries(t *testing.T) {
 	jpg := encodeJPEG(t, makeSolidImage(32, 32, color.RGBA{R: 50, G: 50, B: 50, A: 255}), 85)
 	sid := "s-20261216T100000Z-0000000000000005"
 	now := time.Now().UTC()
-	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, now, jpg, jpg, LatestManifest{Device: "Cam"})
+	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, now, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PlanAndPublishFramePair(ret, sid, 2, now.Add(time.Second), jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid, 2, now.Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PlanAndPublishFramePair(ret, sid, 3, now.Add(2*time.Second), jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid, 3, now.Add(2*time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatal(err)
 	}
 	// Reader holding seq=1 path observes ENOENT and re-reads latest.json showing retained_min_seq=2 for sid.

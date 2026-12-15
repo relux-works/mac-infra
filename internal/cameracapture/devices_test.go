@@ -208,6 +208,36 @@ exit 1
 	if err != nil || len(noisyInv.Cameras) != 1 || noisyInv.Cameras[0].Name != "Tail Camera After Noise" {
 		t.Fatalf("incremental inventory failed after >256KiB noise: inv=%+v err=%v", noisyInv, err)
 	}
+
+	// Abnormally terminated (SIGKILLed) enumeration MUST be refused even after emitting video header.
+	killed := writeExecScript(t, dir, "killed-inv", `
+echo "[AVFoundation indev @ 0x1] AVFoundation video devices:" >&2
+echo "[AVFoundation indev @ 0x1] [0] Partial Cam" >&2
+kill -9 $$
+`)
+	if _, err := ListDevices(context.Background(), killed, 5*time.Second); err == nil || ErrorCodeOf(err) != CodeFFmpegFailed {
+		t.Fatalf("SIGKILLed enumeration got %v, want ffmpeg_failed", err)
+	}
+
+	// Diagnostic line >8192 bytes MUST trigger StderrLineTruncated refusal.
+	longLine := writeExecScript(t, dir, "longline-inv", `
+echo "[AVFoundation indev @ 0x1] AVFoundation video devices:" >&2
+printf '[AVFoundation indev @ 0x1] [0] %9000s\n' "X" >&2
+exit 1
+`)
+	if _, err := ListDevices(context.Background(), longLine, 5*time.Second); err == nil || ErrorCodeOf(err) != CodeFFmpegFailed {
+		t.Fatalf("overlong line enumeration got %v, want ffmpeg_failed", err)
+	}
+
+	// Contradictory Input #0 Stream #0:0 format/dimensions MUST fail closed with format_mismatch.
+	contradictoryInput := `[AVFoundation indev @ 0x1] 'Alex's Bench Camera  Pro' opened
+Input #0, avfoundation, from 'Alex's Bench Camera  Pro:none':
+  Stream #0:0: Video: rawvideo, nv12, 1920x1080, 30 fps
+  Stream #0:0: Video: rawvideo, uyvy422, 1280x720, 30 fps
+`
+	if _, err := VerifyOpenedDevice(contradictoryInput, sel, "1920x1080", "nv12"); err == nil || ErrorCodeOf(err) != CodeFormatMismatch {
+		t.Fatalf("contradictory Input #0 stream records got %v, want format_mismatch", err)
+	}
 }
 
 func TestSelectCameraExactRefusesSubstringSwap(t *testing.T) {

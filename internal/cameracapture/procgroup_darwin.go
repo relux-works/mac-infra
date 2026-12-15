@@ -35,16 +35,18 @@ type ProcSpec struct {
 }
 
 type ProcResult struct {
-	Stdout          []byte
-	Stderr          []byte
-	StdoutTruncated bool
-	StderrTruncated bool
-	StdinErr        error
-	ReadErr         error
-	ExitCode        int
-	TimedOut        bool
-	Canceled        bool
-	WaitErr         error
+	Stdout              []byte
+	Stderr              []byte
+	StdoutTruncated     bool
+	StderrTruncated     bool
+	StderrLineTruncated bool
+	StdinErr            error
+	ReadErr             error
+	ExitCode            int
+	Signaled            bool
+	TimedOut            bool
+	Canceled            bool
+	WaitErr             error
 }
 
 // RunProcessGroup executes a child in its own process group (Setpgid: true)
@@ -132,18 +134,18 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 	// so children never block on full OS pipe buffers.
 	var ioWG sync.WaitGroup
 	var outBuf, errBuf bytes.Buffer
-	var outTrunc, errTrunc bool
+	var outTrunc, errTrunc, errLineTrunc bool
 	var outReadErr, errReadErr, stdinWriteErr error
 
 	ioWG.Add(2)
 	go func() {
 		defer ioWG.Done()
-		outTrunc, outReadErr = drainBounded(outR, &outBuf, spec.MaxStdout, nil)
+		outTrunc, _, outReadErr = drainBounded(outR, &outBuf, spec.MaxStdout, nil)
 		_ = outR.Close()
 	}()
 	go func() {
 		defer ioWG.Done()
-		errTrunc, errReadErr = drainBounded(errR, &errBuf, spec.MaxStderr, spec.OnStderr)
+		errTrunc, errLineTrunc, errReadErr = drainBounded(errR, &errBuf, spec.MaxStderr, spec.OnStderr)
 		_ = errR.Close()
 	}()
 
@@ -194,6 +196,7 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 		res.Stderr = errBuf.Bytes()
 		res.StdoutTruncated = outTrunc
 		res.StderrTruncated = errTrunc
+		res.StderrLineTruncated = errLineTrunc
 		res.StdinErr = errors.Join(stdinWriteErr, stdinCloseErr)
 		res.ReadErr = errors.Join(outReadErr, errReadErr)
 		res.Canceled = canceled
@@ -205,6 +208,9 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 			var ee *exec.ExitError
 			if errors.As(waitErr, &ee) {
 				res.ExitCode = ee.ExitCode()
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					res.Signaled = true
+				}
 			} else {
 				res.ExitCode = -1
 			}
@@ -403,12 +409,13 @@ func keventRetry(kq int, changes, events []unix.Kevent_t, timeout *unix.Timespec
 
 // drainBounded reads r until EOF so child processes never block on full pipes.
 // It stores at most maxBytes in dst, optionally scans lines for onLine, and
-// returns (truncated, nonEOFErr).
-func drainBounded(r io.Reader, dst *bytes.Buffer, maxBytes int, onLine func(string)) (bool, error) {
+// returns (bufTruncated, lineTruncated, nonEOFErr).
+func drainBounded(r io.Reader, dst *bytes.Buffer, maxBytes int, onLine func(string)) (bool, bool, error) {
 	buf := make([]byte, 16*1024)
 	var lineBuf []byte
 	const maxLineScan = 8192
 	truncated := false
+	lineTruncated := false
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
@@ -431,6 +438,8 @@ func drainBounded(r io.Reader, dst *bytes.Buffer, maxBytes int, onLine func(stri
 						lineBuf = lineBuf[:0]
 					} else if len(lineBuf) < maxLineScan {
 						lineBuf = append(lineBuf, b)
+					} else {
+						lineTruncated = true
 					}
 				}
 			}
@@ -440,9 +449,9 @@ func drainBounded(r io.Reader, dst *bytes.Buffer, maxBytes int, onLine func(stri
 				onLine(string(bytes.TrimRight(lineBuf, "\r")))
 			}
 			if errors.Is(err, io.EOF) {
-				return truncated, nil
+				return truncated, lineTruncated, nil
 			}
-			return truncated, err
+			return truncated, lineTruncated, err
 		}
 	}
 }

@@ -327,6 +327,9 @@ func CaptureSingleShot(ctx context.Context, cfg CaptureConfig, inv DeviceInvento
 		if res.ReadErr != nil {
 			return CapturedFrame{}, NewError(CodeFFmpegFailed, "failed reading ffmpeg output pipes", res.ReadErr)
 		}
+		if res.StderrLineTruncated {
+			return CapturedFrame{}, NewError(CodeDeviceIdentityMismatch, "ffmpeg emitted truncated diagnostic line; cannot verify identity", nil)
+		}
 		if runErr != nil {
 			// Check if failure was due to audio/screen/format refusal before generic ffmpeg_failed.
 			if _, vErr := diag.verify(dev, cfg.Size, cfg.PixelFormat); vErr != nil {

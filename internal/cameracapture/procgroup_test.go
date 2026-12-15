@@ -197,7 +197,7 @@ wait
 		t.Fatalf("unexpected kill/reap ordering: %v (want [kill:terminated kill:killed wait])", gotEvents)
 	}
 
-	// 2. Post-start kqueue() creation failure MUST still kill(-pgid) before reap and return error.
+	// 2. Post-start kqueue() creation failure MUST kill(-pgid, SIGTERM), kill(-pgid, SIGKILL), then wait.
 	mu.Lock()
 	events = nil
 	mu.Unlock()
@@ -217,11 +217,11 @@ wait
 	mu.Lock()
 	gotEvents2 := append([]string(nil), events...)
 	mu.Unlock()
-	if len(gotEvents2) != 3 || gotEvents2[2] != "wait" {
-		t.Fatalf("kqueue failure did not kill before reap: %v", gotEvents2)
+	if len(gotEvents2) != 3 || gotEvents2[0] != "kill:terminated" || gotEvents2[1] != "kill:killed" || gotEvents2[2] != "wait" {
+		t.Fatalf("kqueue failure ordering mismatch: %v", gotEvents2)
 	}
 
-	// 3. Post-start kevent() registration failure MUST still kill(-pgid) before reap.
+	// 3a. Post-start kevent() failure on wakeup pipe registration.
 	kqueueOpenFn = origKQ
 	keventFn = func(kq int, changes, evs []unix.Kevent_t, ts *unix.Timespec) (int, error) {
 		return 0, unix.EINVAL
@@ -231,17 +231,51 @@ wait
 	mu.Unlock()
 	res3, err3 := RunProcessGroup(context.Background(), ProcSpec{
 		Path:       script,
-		Args:       []string{filepath.Join(dir, "gc-kevfail.pid")},
+		Args:       []string{filepath.Join(dir, "gc-kevfail-wake.pid")},
 		Env:        BuildSanitizedEnv(nil),
 		GraceDelay: 50 * time.Millisecond,
 	})
 	if !errors.Is(err3, unix.EINVAL) || !res3.Canceled {
-		t.Fatalf("expected EINVAL kevent failure, got res=%+v err=%v", res3, err3)
+		t.Fatalf("expected EINVAL wakeup kevent failure, got res=%+v err=%v", res3, err3)
 	}
 	mu.Lock()
 	gotEvents3 := append([]string(nil), events...)
 	mu.Unlock()
-	if len(gotEvents3) != 3 || gotEvents3[2] != "wait" {
-		t.Fatalf("kevent failure did not kill before reap: %v", gotEvents3)
+	if len(gotEvents3) != 3 || gotEvents3[0] != "kill:terminated" || gotEvents3[1] != "kill:killed" || gotEvents3[2] != "wait" {
+		t.Fatalf("wakeup kevent failure ordering mismatch: %v", gotEvents3)
+	}
+
+	// 3b. Post-start kevent() failure specifically on EVFILT_PROC registration (wakeup succeeds, proc fails).
+	keventFn = func(kq int, changes, evs []unix.Kevent_t, ts *unix.Timespec) (int, error) {
+		for _, ch := range changes {
+			if ch.Filter == unix.EVFILT_PROC {
+				return 0, unix.ENOMEM
+			}
+		}
+		return origKev(kq, changes, evs, ts)
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	pidFile4 := filepath.Join(dir, "gc-kevfail-proc.pid")
+	res4, err4 := RunProcessGroup(context.Background(), ProcSpec{
+		Path:       script,
+		Args:       []string{pidFile4},
+		Env:        BuildSanitizedEnv(nil),
+		GraceDelay: 50 * time.Millisecond,
+	})
+	if !errors.Is(err4, unix.ENOMEM) || !res4.Canceled {
+		t.Fatalf("expected ENOMEM EVFILT_PROC failure, got res=%+v err=%v", res4, err4)
+	}
+	mu.Lock()
+	gotEvents4 := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents4) != 3 || gotEvents4[0] != "kill:terminated" || gotEvents4[1] != "kill:killed" || gotEvents4[2] != "wait" {
+		t.Fatalf("EVFILT_PROC kevent failure ordering mismatch: %v", gotEvents4)
+	}
+	if raw, err := os.ReadFile(pidFile4); err == nil {
+		if gpid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && gpid > 0 {
+			waitPIDDead(t, gpid, 2*time.Second)
+		}
 	}
 }

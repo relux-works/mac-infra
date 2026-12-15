@@ -61,6 +61,7 @@ func Snap(ctx context.Context, cfg CaptureConfig) (LatestManifest, error) {
 		snapID,
 		1,
 		now,
+		time.Time{},
 		frame.FullJPEG,
 		frame.PreviewJPEG,
 		LatestManifest{
@@ -173,61 +174,138 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 		}{line: line, err: rErr}
 	}()
 
-	stopAndDrainCfg := func(waitGrace time.Duration) error {
-		_ = cfgW.Close()
-		tErr := terminateAndReapSupervisor(cmd, waitGrace)
-		<-cfgDone
-		return tErr
+	type readyOutcome struct {
+		line []byte
+		err  error
 	}
+	var gotReady bool
+	var res readyOutcome
+	var gotCfg bool
+	var cfgErr error
+
 	abortSupervisor := func(waitGrace time.Duration) error {
 		_ = readyR.Close()
-		tErr := stopAndDrainCfg(waitGrace)
-		<-readCh
+		_ = cfgW.Close()
+		tErr := terminateAndReapSupervisor(cmd, waitGrace)
+		if !gotReady {
+			<-readCh
+			gotReady = true
+		}
+		if !gotCfg {
+			cfgErr = <-cfgDone
+			gotCfg = true
+		}
 		return tErr
 	}
 
 	timer := time.NewTimer(startTimeout)
 	defer timer.Stop()
 
+	for !gotReady || !gotCfg {
+		var rCh <-chan struct {
+			line []byte
+			err  error
+		}
+		if !gotReady {
+			rCh = readCh
+		}
+		var cCh <-chan error
+		if !gotCfg {
+			cCh = cfgDone
+		}
+		select {
+		case <-ctx.Done():
+			tErr := abortSupervisor(200 * time.Millisecond)
+			return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "series start canceled before readiness", errors.Join(ctx.Err(), tErr))
+		case <-timer.C:
+			tErr := abortSupervisor(200 * time.Millisecond)
+			return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "detached supervisor timed out before readiness", tErr)
+		case cErr := <-cCh:
+			cfgErr = cErr
+			gotCfg = true
+		case r := <-rCh:
+			res = readyOutcome{line: r.line, err: r.err}
+			gotReady = true
+			// If readiness already failed or sent non-OK/malformed reply, abort immediately
+			// without waiting for a stalled config writer.
+			if res.err != nil || len(res.line) == 0 || res.line[len(res.line)-1] != '\n' {
+				tErr := abortSupervisor(5 * time.Second)
+				if cfgErr != nil {
+					return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "config delivery failed before readiness", errors.Join(cfgErr, tErr))
+				}
+				return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "detached supervisor closed readiness pipe without complete reply", errors.Join(res.err, tErr))
+			}
+			var peek ReadinessReply
+			if err := json.Unmarshal(res.line, &peek); err != nil {
+				tErr := abortSupervisor(5 * time.Second)
+				return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "malformed supervisor readiness reply", errors.Join(err, tErr))
+			}
+			if !peek.OK {
+				tErr := abortSupervisor(5 * time.Second)
+				code := peek.Code
+				if code == "" {
+					code = CodeSupervisorStartFailed
+				}
+				return peek, NewError(code, peek.Error, tErr)
+			}
+		}
+	}
+
+	var reply ReadinessReply
+	if err := json.Unmarshal(res.line, &reply); err != nil {
+		tErr := terminateAndReapSupervisor(cmd, 5*time.Second)
+		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "malformed supervisor readiness reply", errors.Join(err, tErr))
+	}
+	// Validate complete correlated success envelope before detaching.
+	validSuccess := cfgErr == nil &&
+		reply.OK &&
+		seriesIDPattern.MatchString(reply.SeriesID) &&
+		reply.State == StateRunning &&
+		reply.PID == cmd.Process.Pid &&
+		reply.OutDir == cfg.Capture.OutDir &&
+		reply.Latest != nil &&
+		reply.Latest.SeriesID == reply.SeriesID &&
+		reply.Latest.Seq == 1 &&
+		validateLatestManifest(cfg.Capture.OutDir, reply.Latest) == nil &&
+		reply.Series != nil &&
+		reply.Series.SeriesID == reply.SeriesID &&
+		reply.Series.State == StateRunning &&
+		reply.Series.PID == cmd.Process.Pid &&
+		reply.Series.LastSeq == 1
+	if !validSuccess {
+		tErr := terminateAndReapSupervisor(cmd, 5*time.Second)
+		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "incomplete or inconsistent supervisor readiness success envelope", errors.Join(cfgErr, tErr))
+	}
+	_ = cmd.Process.Release()
+	return reply, nil
+}
+
+type procWaitState int
+
+const (
+	procWaitTimeout procWaitState = iota
+	procWaitExited
+	procWaitError
+)
+
+func boundedFinalReap(cmd *exec.Cmd, limit time.Duration) error {
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- procWaitFn(cmd)
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
 	select {
-	case <-ctx.Done():
-		tErr := abortSupervisor(200 * time.Millisecond)
-		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "series start canceled before readiness", errors.Join(ctx.Err(), tErr))
+	case wErr := <-waitCh:
+		if wErr != nil {
+			var ee *exec.ExitError
+			if !errors.As(wErr, &ee) {
+				return wErr
+			}
+		}
+		return nil
 	case <-timer.C:
-		tErr := abortSupervisor(200 * time.Millisecond)
-		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "detached supervisor timed out before readiness", tErr)
-	case res := <-readCh:
-		// Require complete LF-terminated readiness JSON line (reject unterminated EOF).
-		if res.err != nil || len(res.line) == 0 || res.line[len(res.line)-1] != '\n' {
-			_ = cfgW.Close()
-			tErr := terminateAndReapSupervisor(cmd, 5*time.Second)
-			cfgErr := <-cfgDone
-			if cfgErr != nil {
-				return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "config delivery failed before readiness", errors.Join(cfgErr, tErr))
-			}
-			return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "detached supervisor closed readiness pipe without complete reply", errors.Join(res.err, tErr))
-		}
-		var reply ReadinessReply
-		if err := json.Unmarshal(res.line, &reply); err != nil {
-			tErr := stopAndDrainCfg(5 * time.Second)
-			return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "malformed supervisor readiness reply", errors.Join(err, tErr))
-		}
-		if !reply.OK {
-			tErr := stopAndDrainCfg(5 * time.Second)
-			code := reply.Code
-			if code == "" {
-				code = CodeSupervisorStartFailed
-			}
-			return reply, NewError(code, reply.Error, tErr)
-		}
-		cfgErr := <-cfgDone
-		// Validate complete success envelope before detaching.
-		if cfgErr != nil || reply.SeriesID == "" || reply.State != StateRunning || reply.PID <= 0 || reply.OutDir == "" || reply.Latest == nil || reply.Latest.Seq != 1 || reply.Series == nil || reply.Series.SeriesID != reply.SeriesID {
-			tErr := terminateAndReapSupervisor(cmd, 5*time.Second)
-			return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "incomplete supervisor readiness success envelope", errors.Join(cfgErr, tErr))
-		}
-		_ = cmd.Process.Release()
-		return reply, nil
+		return fmt.Errorf("supervisor reap timed out after %s", limit)
 	}
 }
 
@@ -243,23 +321,21 @@ func terminateAndReapSupervisor(cmd *exec.Cmd, initialWait time.Duration) error 
 
 	kq, kqErr := kqueueOpenFn()
 	if kqErr != nil {
+		termErr = errors.Join(termErr, kqErr)
 		_ = procKillFn(-pid, syscall.SIGTERM)
 		time.Sleep(200 * time.Millisecond)
 		if kErr := procKillFn(-pid, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) {
 			termErr = errors.Join(termErr, kErr)
 		}
-		if wErr := procWaitFn(cmd); wErr != nil {
-			var ee *exec.ExitError
-			if !errors.As(wErr, &ee) {
-				termErr = errors.Join(termErr, wErr)
-			}
+		if wErr := boundedFinalReap(cmd, 5*time.Second); wErr != nil {
+			termErr = errors.Join(termErr, wErr)
 		}
 		return termErr
 	}
 	unix.CloseOnExec(kq)
 	defer unix.Close(kq)
 
-	exited := false
+	state := procWaitTimeout
 	reg := []unix.Kevent_t{{
 		Ident:  uint64(pid),
 		Filter: unix.EVFILT_PROC,
@@ -268,71 +344,88 @@ func terminateAndReapSupervisor(cmd *exec.Cmd, initialWait time.Duration) error 
 	}}
 	if _, err := keventRetry(kq, reg, nil, nil); err != nil {
 		if errors.Is(err, unix.ESRCH) {
-			exited = true
+			state = procWaitExited
 		} else {
+			termErr = errors.Join(termErr, err)
 			_ = procKillFn(-pid, syscall.SIGTERM)
 			time.Sleep(200 * time.Millisecond)
 			if kErr := procKillFn(-pid, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) {
 				termErr = errors.Join(termErr, kErr)
 			}
-			if wErr := procWaitFn(cmd); wErr != nil {
-				var ee *exec.ExitError
-				if !errors.As(wErr, &ee) {
-					termErr = errors.Join(termErr, wErr)
-				}
+			if wErr := boundedFinalReap(cmd, 5*time.Second); wErr != nil {
+				termErr = errors.Join(termErr, wErr)
 			}
 			return termErr
 		}
 	}
 
-	if !exited && initialWait > 0 {
-		exited = waitProcExitBool(kq, pid, initialWait)
-	}
-	if !exited {
-		// Supervisor runs with Setsid: true so -pid targets its entire process group.
-		_ = procKillFn(-pid, syscall.SIGTERM)
-		exited = waitProcExitBool(kq, pid, 2*time.Second)
-	}
-	// Always finalize any remaining group members strictly BEFORE the sole reap.
-	// On Darwin XNU, kill(-pid, SIGKILL) against an already-exited zombie session
-	// leader can return EPERM alongside ESRCH when no live group members remain.
-	if kErr := procKillFn(-pid, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) && !(exited && errors.Is(kErr, syscall.EPERM)) {
-		termErr = errors.Join(termErr, kErr)
-	}
-	if !exited {
-		_ = waitProcExitBool(kq, pid, 2*time.Second)
-	}
-	if wErr := procWaitFn(cmd); wErr != nil {
-		var ee *exec.ExitError
-		if !errors.As(wErr, &ee) {
+	if state != procWaitExited && initialWait > 0 {
+		var wErr error
+		state, wErr = waitProcExitStatus(kq, pid, initialWait)
+		if wErr != nil {
 			termErr = errors.Join(termErr, wErr)
 		}
+	}
+	if state != procWaitExited {
+		// Supervisor runs with Setsid: true so -pid targets its entire process group.
+		_ = procKillFn(-pid, syscall.SIGTERM)
+		var wErr error
+		state, wErr = waitProcExitStatus(kq, pid, 2*time.Second)
+		if wErr != nil {
+			termErr = errors.Join(termErr, wErr)
+		}
+	}
+	// Always finalize any remaining group members strictly BEFORE the sole reap.
+	// Suppress XNU zombie-pgid EPERM ONLY when leader exit was explicitly confirmed.
+	if kErr := procKillFn(-pid, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) && !(state == procWaitExited && errors.Is(kErr, syscall.EPERM)) {
+		termErr = errors.Join(termErr, kErr)
+	}
+	if state != procWaitExited {
+		var wErr error
+		state, wErr = waitProcExitStatus(kq, pid, 2*time.Second)
+		if wErr != nil {
+			termErr = errors.Join(termErr, wErr)
+		}
+		if state != procWaitExited {
+			termErr = errors.Join(termErr, fmt.Errorf("supervisor pid %d exit not confirmed after SIGKILL", pid))
+		}
+	}
+	// All -pid signaling has completed; perform the single final reap with bounded caller wait.
+	if wErr := boundedFinalReap(cmd, 5*time.Second); wErr != nil {
+		termErr = errors.Join(termErr, wErr)
 	}
 	return termErr
 }
 
-func waitProcExitBool(kq int, pid int, grace time.Duration) bool {
+func waitProcExitStatus(kq int, pid int, grace time.Duration) (procWaitState, error) {
 	if grace <= 0 {
-		return false
+		return procWaitTimeout, nil
 	}
 	deadline := time.Now().Add(grace)
 	events := make([]unix.Kevent_t, 4)
 	for {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return false
+			return procWaitTimeout, nil
 		}
 		ts := unix.NsecToTimespec(rem.Nanoseconds())
 		n, err := keventRetry(kq, nil, events, &ts)
-		if err != nil || n == 0 {
-			return false
+		if err != nil {
+			return procWaitError, err
+		}
+		if n == 0 {
+			return procWaitTimeout, nil
 		}
 		for _, ev := range events[:n] {
-			if ev.Filter == unix.EVFILT_PROC && int(ev.Ident) == pid {
-				return true
+			// Check EV_ERROR strictly BEFORE accepting EVFILT_PROC match.
+			if ev.Flags&unix.EV_ERROR != 0 {
+				if syscall.Errno(ev.Data) == syscall.ESRCH {
+					return procWaitExited, nil
+				}
+				return procWaitError, syscall.Errno(ev.Data)
 			}
-			if ev.Flags&unix.EV_ERROR != 0 && syscall.Errno(ev.Data) == syscall.ESRCH {
-				return true
+			if ev.Filter == unix.EVFILT_PROC && int(ev.Ident) == pid {
+				return procWaitExited, nil
 			}
 		}
 	}
@@ -468,6 +561,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 	sup.hookWorker = NewHookWorker(sup.lifeCtx, cfg.Hook, deadlineMono, sup.recordHookStats)
 
 	finalize := func() int {
+		sup.hookWorker.StopAccepting()
 		sup.lifeCancel()
 		sup.hookWorker.Close()
 		var ctrlErr error
@@ -476,13 +570,18 @@ func RunSupervisor(readinessFD, configFD int) int {
 		}
 		stopSignals()
 		finalErr := sup.writeFinalManifest()
-		if ctrlErr != nil || finalErr != nil {
-			return 1
-		}
-		if sup.finalState() == StateError {
+		if ctrlErr != nil || finalErr != nil || sup.hasFatalErr() || sup.finalState() == StateError {
 			return 1
 		}
 		return 0
+	}
+	failAfterFinalize := func(err error) int {
+		finCode := finalize()
+		rCode := failReady(err)
+		if finCode != 0 && rCode == 0 {
+			return finCode
+		}
+		return rCode
 	}
 
 	// Readiness: enumerate camera, verify unique non-screen identity, execute first detached capture.
@@ -490,8 +589,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 	if readyRem <= 0 {
 		err := NewError(CodeCaptureTimeout, "series duration elapsed before readiness capture", nil)
 		sup.requestStop(StateError, ErrorCodeOf(err), err.Error())
-		finalize()
-		return failReady(err)
+		return failAfterFinalize(err)
 	}
 	listCtx, listCancel := context.WithTimeout(sup.lifeCtx, min(DefaultListTimeout, readyRem))
 	inv, err := ListDevices(listCtx, cfg.Capture.FFmpegPath, min(DefaultListTimeout, readyRem))
@@ -502,14 +600,12 @@ func RunSupervisor(readinessFD, configFD int) int {
 		} else {
 			sup.requestStop(StateError, ErrorCodeOf(err), err.Error())
 		}
-		finalize()
-		return failReady(err)
+		return failAfterFinalize(err)
 	}
 	dev, err := SelectCamera(inv, cfg.Capture.Device)
 	if err != nil {
 		sup.requestStop(StateError, ErrorCodeOf(err), err.Error())
-		finalize()
-		return failReady(err)
+		return failAfterFinalize(err)
 	}
 	sup.mu.Lock()
 	sup.manifest.Device = dev
@@ -519,8 +615,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 	if capTimeout <= 0 {
 		err := NewError(CodeCaptureTimeout, "no remaining duration for readiness capture", nil)
 		sup.requestStop(StateError, ErrorCodeOf(err), err.Error())
-		finalize()
-		return failReady(err)
+		return failAfterFinalize(err)
 	}
 	capCtx, capCancel := context.WithTimeout(sup.lifeCtx, capTimeout)
 	firstFrame, err := CaptureSingleShot(capCtx, cfg.Capture, inv, dev, true)
@@ -531,8 +626,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 		} else {
 			sup.requestStop(StateError, ErrorCodeOf(err), err.Error())
 		}
-		finalize()
-		return failReady(err)
+		return failAfterFinalize(err)
 	}
 
 	tracker := NewDiffTracker(cfg.Diff)
@@ -555,6 +649,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 			seriesID,
 			1,
 			firstNow,
+			deadlineMono,
 			firstFrame.FullJPEG,
 			firstFrame.PreviewJPEG,
 			LatestManifest{
@@ -574,14 +669,30 @@ func RunSupervisor(readinessFD, configFD int) int {
 			},
 		)
 		if pErr != nil {
+			if pub1.Committed {
+				tracker.CommitEmitted(firstFrame.PreviewImage, firstDec, firstNow)
+				sup.recordEmitted(1, pub1)
+			}
 			readyCommitErr = pErr
-			sup.requestStopLocked(StateError, ErrorCodeOf(pErr), pErr.Error())
+			if ErrorCodeOf(pErr) == CodeCaptureTimeout && !time.Now().Before(deadlineMono) {
+				sup.requestStopLocked(StateCompleted, "", "")
+			} else {
+				sup.requestStopLocked(StateError, ErrorCodeOf(pErr), pErr.Error())
+			}
+		} else if !time.Now().Before(deadlineMono) {
+			tracker.CommitEmitted(firstFrame.PreviewImage, firstDec, firstNow)
+			sup.recordEmitted(1, pub1)
+			readyCommitErr = NewError(CodeCaptureTimeout, "series duration expired before readiness delivery", nil)
+			sup.requestStopLocked(StateCompleted, "", "")
 		} else {
 			tracker.CommitEmitted(firstFrame.PreviewImage, firstDec, firstNow)
 			sup.markRunningLocked(pub1)
 			if mErr := sup.commitManifest(); mErr != nil {
 				readyCommitErr = mErr
 				sup.requestStopLocked(StateError, ErrorCodeOf(mErr), mErr.Error())
+			} else if !time.Now().Before(deadlineMono) {
+				readyCommitErr = NewError(CodeCaptureTimeout, "series duration expired before readiness reply", nil)
+				sup.requestStopLocked(StateCompleted, "", "")
 			} else {
 				snapMan := sup.snapshotManifest()
 				latestCopy := pub1.Latest
@@ -597,7 +708,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 					// Launcher abandoned the readiness pipe: stop cleanly instead of running orphaned.
 					readyDeliveryErr = NewError(CodeSupervisorStartFailed, "launcher abandoned readiness pipe", rErr)
 					sup.requestStopLocked(StateStopped, CodeSupervisorStartFailed, readyDeliveryErr.Error())
-				} else {
+				} else if time.Now().Before(deadlineMono) {
 					sup.hookWorker.Enqueue(frameEventFromLatest(pub1.Latest))
 				}
 			}
@@ -606,11 +717,10 @@ func RunSupervisor(readinessFD, configFD int) int {
 	sup.pubMu.Unlock()
 
 	if readyCommitErr != nil {
-		finalize()
-		return failReady(readyCommitErr)
+		return failAfterFinalize(readyCommitErr)
 	}
 	if readyDeliveryErr != nil {
-		finalize()
+		_ = finalize()
 		return 1
 	}
 
@@ -721,6 +831,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 					seriesID,
 					nextSeq,
 					capNow,
+					deadlineMono,
 					frame.FullJPEG,
 					frame.PreviewJPEG,
 					LatestManifest{
@@ -740,7 +851,16 @@ func RunSupervisor(readinessFD, configFD int) int {
 					},
 				)
 				if pubErr != nil {
-					sup.requestStopLocked(StateError, ErrorCodeOf(pubErr), pubErr.Error())
+					if pub.Committed {
+						tracker.CommitEmitted(frame.PreviewImage, dec, capNow)
+						sup.recordEmitted(nextSeq, pub)
+						nextSeq++
+					}
+					if ErrorCodeOf(pubErr) == CodeCaptureTimeout && !time.Now().Before(deadlineMono) {
+						sup.requestStopLocked(StateCompleted, "", "")
+					} else {
+						sup.requestStopLocked(StateError, ErrorCodeOf(pubErr), pubErr.Error())
+					}
 					fatalBreak = true
 				} else {
 					tracker.CommitEmitted(frame.PreviewImage, dec, capNow)
@@ -749,8 +869,11 @@ func RunSupervisor(readinessFD, configFD int) int {
 					if err := sup.commitManifest(); err != nil {
 						sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
 						fatalBreak = true
-					} else {
+					} else if time.Now().Before(deadlineMono) {
 						sup.hookWorker.Enqueue(frameEventFromLatest(pub.Latest))
+					} else {
+						sup.requestStopLocked(StateCompleted, "", "")
+						fatalBreak = true
 					}
 				}
 			}
@@ -783,6 +906,7 @@ type supervisor struct {
 	mu           sync.Mutex
 	manifest     SeriesManifest
 	stopping     bool
+	fatalErr     error
 	terminalWant SeriesState
 	terminalCode Code
 	terminalMsg  string
@@ -810,11 +934,11 @@ func frameEventFromLatest(m LatestManifest) FrameEvent {
 
 func terminalPriority(s SeriesState) int {
 	switch s {
-	case StateStopped:
-		return 3
-	case StateCompleted:
-		return 2
 	case StateError:
+		return 3
+	case StateStopped:
+		return 2
+	case StateCompleted:
 		return 1
 	default:
 		return 0
@@ -825,6 +949,31 @@ func (s *supervisor) isStopping() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stopping
+}
+
+func (s *supervisor) hasFatalErr() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fatalErr != nil
+}
+
+func (s *supervisor) recordFatalErr(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.fatalErr == nil {
+		s.fatalErr = err
+	}
+	s.stopping = true
+	if terminalPriority(StateError) > terminalPriority(s.terminalWant) {
+		s.terminalWant = StateError
+	}
+	if s.terminalCode == "" {
+		s.terminalCode = ErrorCodeOf(err)
+		s.terminalMsg = err.Error()
+	}
+	s.mu.Unlock()
 }
 
 func (s *supervisor) finalState() SeriesState {
@@ -840,6 +989,11 @@ func (s *supervisor) requestStop(want SeriesState, code Code, msg string) {
 }
 
 func (s *supervisor) requestStopLocked(want SeriesState, code Code, msg string) {
+	// Close hook admission and drop pending work strictly at the serialized stop
+	// transition BEFORE persisting stopping manifest so a finishing hook cannot pop new work.
+	if s.hookWorker != nil {
+		s.hookWorker.StopAccepting()
+	}
 	needPersistStopping := false
 	s.mu.Lock()
 	if !s.stopping {
@@ -849,6 +1003,9 @@ func (s *supervisor) requestStopLocked(want SeriesState, code Code, msg string) 
 			s.manifest.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 			needPersistStopping = true
 		}
+	}
+	if want == StateError && s.fatalErr == nil {
+		s.fatalErr = NewError(code, msg, nil)
 	}
 	if terminalPriority(want) > terminalPriority(s.terminalWant) {
 		s.terminalWant = want
@@ -863,7 +1020,9 @@ func (s *supervisor) requestStopLocked(want SeriesState, code Code, msg string) 
 	s.mu.Unlock()
 
 	if needPersistStopping {
-		_ = s.commitManifest()
+		if mErr := s.commitManifest(); mErr != nil {
+			s.recordFatalErr(mErr)
+		}
 	}
 	s.lifeCancel()
 }
@@ -945,7 +1104,10 @@ func (s *supervisor) recordHookStats(invocations, failures, overruns int64) {
 	stopping := s.stopping
 	s.mu.Unlock()
 	if !stopping {
-		_ = s.commitManifest()
+		if mErr := s.commitManifest(); mErr != nil {
+			s.recordFatalErr(mErr)
+			s.lifeCancel()
+		}
 	}
 }
 
@@ -1001,11 +1163,13 @@ func (s *supervisor) handleControl(req ControlRequest) ControlResponse {
 			}
 		}
 		s.requestStop(StateStopped, "", "")
+		snap := s.snapshotManifest()
 		return ControlResponse{
 			OK:       true,
 			SeriesID: s.seriesID,
-			State:    StateStopping,
+			State:    snap.State,
 			PID:      os.Getpid(),
+			LastSeq:  snap.LastSeq,
 		}
 	default:
 		return ControlResponse{
@@ -1038,7 +1202,8 @@ func StatusSeries(name, outDir string) (StatusReport, error) {
 
 	var held bool
 	var series *SeriesManifest
-	for attempt := 0; attempt < 2; attempt++ {
+	stable := false
+	for attempt := 0; attempt < 3; attempt++ {
 		sBefore, bErr := store.ReadSeries()
 		if bErr != nil && !errors.Is(bErr, os.ErrNotExist) {
 			return StatusReport{}, bErr
@@ -1055,8 +1220,13 @@ func StatusSeries(name, outDir string) (StatusReport, error) {
 		series = sAfter
 		same := (sBefore == nil && sAfter == nil) || (sBefore != nil && sAfter != nil && sBefore.SeriesID == sAfter.SeriesID && sBefore.State == sAfter.State)
 		if same {
+			stable = true
 			break
 		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !stable {
+		return StatusReport{}, NewError(CodeStorageError, "series.json changed concurrently during status probe", nil)
 	}
 
 	latest, lErr := store.ReadLatest()
@@ -1066,17 +1236,27 @@ func StatusSeries(name, outDir string) (StatusReport, error) {
 
 	runningSeries := false
 	captureBusy := false
+	uncertain := false
 	if held {
-		if (series != nil && !series.State.IsTerminal()) || store.HasControlSocket() {
+		liveControl := false
+		if store.HasControlSocket() {
+			if resp, dErr := DialControl(store.OutFD(), canon, ControlRequest{Op: "status"}, time.Now().Add(500*time.Millisecond)); dErr == nil && resp.OK {
+				liveControl = true
+			}
+		}
+		if liveControl {
+			runningSeries = true
+		} else if series != nil && (series.State == StateStarting || series.State == StateStopping) && !store.HasControlSocket() {
+			// Brief startup or shutdown window before control.sock bind / after control.sock unlink.
 			runningSeries = true
 		} else {
-			// Writer lock held without active series manifest/socket -> concurrent snap.
+			// Writer lock held without a live supervisor control listener -> concurrent snap.
 			captureBusy = true
+			if series != nil && !series.State.IsTerminal() {
+				uncertain = true
+			}
 		}
-	}
-
-	uncertain := false
-	if !held && series != nil && !series.State.IsTerminal() {
+	} else if series != nil && !series.State.IsTerminal() {
 		uncertain = true
 	}
 	return StatusReport{
@@ -1137,6 +1317,9 @@ func StopSeries(ctx context.Context, cfg StopConfig) (StopReport, error) {
 		return StopReport{}, err
 	}
 	if !held {
+		if !time.Now().Before(deadline) {
+			return StopReport{}, NewError(CodeStopTimeout, fmt.Sprintf("series %q lock probe completed after %s deadline", targetID, cfg.Timeout), nil)
+		}
 		return evaluateFreeLockAfterStop(store, canon, targetID, true)
 	}
 

@@ -528,7 +528,14 @@ func TestSetupScopedInstallCameraCapture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("codesign -dvvv failed: %v\n%s", err, infoOut)
 	}
-	if !strings.Contains(string(infoOut), "Identifier=works.relux.mac-camera-capture") {
-		t.Fatalf("missing expected codesign identifier works.relux.mac-camera-capture:\n%s", string(infoOut))
+	matchedID := false
+	for _, line := range strings.Split(string(infoOut), "\n") {
+		if strings.TrimSpace(line) == "Identifier=works.relux.mac-camera-capture" {
+			matchedID = true
+			break
+		}
+	}
+	if !matchedID {
+		t.Fatalf("missing exact codesign line Identifier=works.relux.mac-camera-capture:\n%s", string(infoOut))
 	}
 }

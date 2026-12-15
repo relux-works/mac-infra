@@ -3,6 +3,7 @@
 package cameracapture
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -457,6 +458,8 @@ exit 0
 		t.Fatal(err)
 	}
 	cmd := exec.Command(exe, "_supervise", "--readiness-fd", "3", "--config-fd", "4")
+	var supStderr bytes.Buffer
+	cmd.Stderr = &supStderr
 	cmd.ExtraFiles = []*os.File{readyW, cfgR}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -473,13 +476,12 @@ exit 0
 	_ = readyR.Close()
 	_ = os.WriteFile(releaseMarker, []byte("go"), 0o600)
 
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
-	select {
-	case <-waitDone:
-	case <-time.After(5 * time.Second):
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		t.Fatal("supervisor kept running orphaned after readiness pipe closed")
+	// Single-owner non-reaping wait + fallback termination strictly before sole reap.
+	if err := terminateAndReapSupervisor(cmd, 5*time.Second); err != nil {
+		t.Fatalf("supervisor abandonment reap error: %v", err)
+	}
+	if strings.Contains(supStderr.String(), "WARNING: DATA RACE") {
+		t.Fatalf("detached supervisor reported data race:\n%s", supStderr.String())
 	}
 	st, err := StatusSeries("", cfg.Capture.OutDir)
 	if err != nil {
@@ -661,7 +663,8 @@ func TestSeriesStopDisappearingSocketInFlightSuccessionAndTimeout(t *testing.T) 
 		t.Fatalf("disappearing socket stop got rep=%+v err=%v", rep1, err)
 	}
 
-	// 2. Bounded stop timeout MUST NOT return success when lock is held past timeout.
+	// 2. Bounded stop timeout MUST NOT accept a near-deadline late release (15ms past 120ms deadline,
+	// well inside the old 25ms polling overshoot).
 	out2 := filepath.Join(dir, "timeout-stop")
 	holder, err := OpenRootAndLock(out2, true)
 	if err != nil {
@@ -681,19 +684,36 @@ func TestSeriesStopDisappearingSocketInFlightSuccessionAndTimeout(t *testing.T) 
 		holder.Close()
 		t.Fatal(err)
 	}
-	// Release lock slightly AFTER the 120ms stop timeout to ensure StopSeries does not accept late release.
+	// Verify StatusSeries distinguishes a non-series lock holder (snap) even when stale
+	// non-terminal series.json sits on disk with no live control.sock listener!
+	stSnapOnStale, sErr := StatusSeries("", out2)
+	if sErr != nil || stSnapOnStale.Running || !stSnapOnStale.CaptureBusy || !stSnapOnStale.UncertainCleanup {
+		t.Fatalf("expected running=false capture_busy=true uncertain_cleanup=true for snap on stale series.json, got %+v err=%v", stSnapOnStale, sErr)
+	}
+
+	// Verify PlanAndPublishFramePair refuses to commit after an expired deadline and leaves zero frames.
+	if _, pErr := holder.PlanAndPublishFramePair(
+		RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2},
+		sidHold, 1, time.Now().UTC(), time.Now().Add(-time.Millisecond), j1, j1, LatestManifest{Device: "Cam"},
+	); pErr == nil || ErrorCodeOf(pErr) != CodeCaptureTimeout {
+		t.Fatalf("expired deadline publish got %v, want capture_timeout", pErr)
+	}
+	if _, lErr := os.Lstat(filepath.Join(holder.OutDir, "latest.json")); !os.IsNotExist(lErr) {
+		t.Fatalf("expired deadline publish wrote latest.json")
+	}
+
 	closeDone := make(chan struct{})
 	go func() {
 		defer close(closeDone)
-		time.Sleep(180 * time.Millisecond)
+		time.Sleep(135 * time.Millisecond)
 		holder.Close()
 	}()
 	defer func() { <-closeDone }()
 	start := time.Now()
 	_, err = StopSeries(context.Background(), StopConfig{OutDir: out2, SeriesID: sidHold, Timeout: 120 * time.Millisecond})
 	elapsed := time.Since(start)
-	if ErrorCodeOf(err) != CodeStopTimeout || ExitCodeOf(err) != 1 {
-		t.Fatalf("expected stop_timeout/1, got %v (elapsed=%s)", err, elapsed)
+	if err == nil || ErrorCodeOf(err) != CodeStopTimeout || ExitCodeOf(err) != 1 {
+		t.Fatalf("expected stop_timeout/1 on near-deadline release, got %v (elapsed=%s)", err, elapsed)
 	}
 	if elapsed > 600*time.Millisecond {
 		t.Fatalf("stop timeout exceeded bounded wait: %s", elapsed)
@@ -860,6 +880,35 @@ func TestSeriesGoldenWireJSONFields(t *testing.T) {
 	}
 	if _, ok := cMap["last_seq"]; !ok {
 		t.Fatalf("ControlResponse JSON omitted required last_seq at zero: %s", string(rawC))
+	}
+
+	// Stop control acknowledgement MUST carry the manifest's actual LastSeq (never hard-coded 0).
+	base := shortTempDir(t)
+	st, err := OpenRootAndLock(filepath.Join(base, "ack-seq"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.InitSubdirsAndReconcile(RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2}); err != nil {
+		t.Fatal(err)
+	}
+	lctx, lcancel := context.WithCancel(context.Background())
+	defer lcancel()
+	sup := &supervisor{
+		store:      st,
+		seriesID:   m.SeriesID,
+		lifeCtx:    lctx,
+		lifeCancel: lcancel,
+		manifest: SeriesManifest{
+			Schema:   SchemaSeries,
+			SeriesID: m.SeriesID,
+			State:    StateRunning,
+			LastSeq:  7,
+		},
+	}
+	stopAck := sup.handleControl(ControlRequest{Op: "stop", SeriesID: m.SeriesID})
+	if !stopAck.OK || stopAck.State != StateStopping || stopAck.LastSeq != 7 {
+		t.Fatalf("stop ACK missing serialized last_seq=7: %+v", stopAck)
 	}
 }
 

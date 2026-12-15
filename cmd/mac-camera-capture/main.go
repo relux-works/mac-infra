@@ -49,23 +49,27 @@ func wantsJSON(args []string) bool {
 	return false
 }
 
-func parseFlags(fs *flag.FlagSet, args []string, stderr io.Writer) error {
+func parseFlags(fs *flag.FlagSet, args []string, stderr io.Writer) int {
 	var buf bytes.Buffer
 	fs.SetOutput(&buf)
 	err := fs.Parse(args)
 	if err != nil {
 		if wantsJSON(args) {
-			writeError(stderr, true, cameracapture.NewError(cameracapture.CodeInvalidArgs, strings.TrimSpace(buf.String()), nil))
-		} else if buf.Len() > 0 {
-			_, _ = stderr.Write(buf.Bytes())
+			return writeError(stderr, true, cameracapture.NewError(cameracapture.CodeInvalidArgs, strings.TrimSpace(buf.String()), nil))
 		}
+		if buf.Len() > 0 {
+			if _, wErr := stderr.Write(buf.Bytes()); wErr != nil {
+				return 1
+			}
+		}
+		return 2
 	}
-	return err
+	return 0
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		printUsage(stdout)
+		_ = printUsage(stdout)
 		return 2
 	}
 	switch args[0] {
@@ -83,24 +87,37 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	case "help", "--help", "-h":
-		printUsage(stdout)
+		if err := printUsage(stdout); err != nil {
+			return 1
+		}
 		return 0
 	default:
-		writeError(stderr, wantsJSON(args[1:]), cameracapture.NewError(cameracapture.CodeInvalidArgs, fmt.Sprintf("unknown command %q", args[0]), nil))
-		if !wantsJSON(args[1:]) {
-			printUsage(stderr)
+		asJSON := wantsJSON(args[1:])
+		code := writeError(stderr, asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, fmt.Sprintf("unknown command %q", args[0]), nil))
+		if !asJSON {
+			if err := printUsage(stderr); err != nil {
+				return 1
+			}
 		}
-		return 2
+		return code
 	}
 }
 
-func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  mac-camera-capture devices [--json] [--ffmpeg PATH] [--timeout DUR]")
-	fmt.Fprintln(w, "  mac-camera-capture snap [flags]")
-	fmt.Fprintln(w, "  mac-camera-capture series <start|status|stop> [flags]")
-	fmt.Fprintln(w, "  mac-camera-capture version")
-	fmt.Fprintln(w, "  mac-camera-capture help")
+func printUsage(w io.Writer) error {
+	lines := []string{
+		"Usage:",
+		"  mac-camera-capture devices [--json] [--ffmpeg PATH] [--timeout DUR]",
+		"  mac-camera-capture snap [flags]",
+		"  mac-camera-capture series <start|status|stop> [flags]",
+		"  mac-camera-capture version",
+		"  mac-camera-capture help",
+	}
+	for _, line := range lines {
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func writeJSON(w io.Writer, v any) int {
@@ -117,16 +134,24 @@ func writeJSON(w io.Writer, v any) int {
 
 func writeError(w io.Writer, asJSON bool, err error) int {
 	code := cameracapture.ErrorCodeOf(err)
+	var writeErr error
 	if asJSON {
 		payload := map[string]any{
 			"ok":    false,
 			"code":  code,
 			"error": err.Error(),
 		}
-		raw, _ := json.Marshal(payload)
-		_, _ = w.Write(append(raw, '\n'))
+		raw, mErr := json.Marshal(payload)
+		if mErr != nil {
+			writeErr = mErr
+		} else {
+			_, writeErr = w.Write(append(raw, '\n'))
+		}
 	} else {
-		_, _ = fmt.Fprintf(w, "mac-camera-capture: %s\n", err.Error())
+		_, writeErr = fmt.Fprintf(w, "mac-camera-capture: %s\n", err.Error())
+	}
+	if writeErr != nil {
+		return 1
 	}
 	return cameracapture.ExitCodeOf(err)
 }
@@ -136,8 +161,8 @@ func runDevices(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "output JSON")
 	ffmpegPath := fs.String("ffmpeg", cameracapture.DefaultFFmpegPath, "clean absolute path to ffmpeg executable")
 	timeout := fs.Duration("timeout", cameracapture.DefaultListTimeout, "enumeration timeout")
-	if err := parseFlags(fs, args, stderr); err != nil {
-		return 2
+	if code := parseFlags(fs, args, stderr); code != 0 {
+		return code
 	}
 	if fs.NArg() > 0 {
 		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "devices takes no positional arguments", nil))
@@ -192,8 +217,8 @@ func runSnap(args []string, stdout, stderr io.Writer) int {
 	var cfg cameracapture.CaptureConfig
 	bindCommonCaptureFlags(fs, &cfg)
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := parseFlags(fs, args, stderr); err != nil {
-		return 2
+	if code := parseFlags(fs, args, stderr); code != 0 {
+		return code
 	}
 	if fs.NArg() > 0 {
 		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "snap takes no positional arguments", nil))
@@ -219,8 +244,8 @@ func runSnap(args []string, stdout, stderr io.Writer) int {
 }
 
 func runSeries(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		return writeError(stderr, false, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series requires subcommand: start, status, or stop", nil))
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return writeError(stderr, wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "series requires subcommand: start, status, or stop", nil))
 	}
 	switch args[0] {
 	case "start":
@@ -247,8 +272,8 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&hookArgs, "on-frame-arg", "literal argument passed to --on-frame executable (repeatable)")
 	fs.DurationVar(&cfg.Hook.Timeout, "hook-timeout", cameracapture.DefaultHookTimeout, "per-hook invocation timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := parseFlags(fs, args, stderr); err != nil {
-		return 2
+	if code := parseFlags(fs, args, stderr); code != 0 {
+		return code
 	}
 	if fs.NArg() > 0 {
 		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series start takes no positional arguments", nil))
@@ -256,6 +281,9 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "max-skip-interval" {
 			cfg.Diff.MaxSkipIntervalSet = true
+		}
+		if f.Name == "hook-timeout" {
+			cfg.Hook.TimeoutSet = true
 		}
 	})
 	cfg.Hook.Args = []string(hookArgs)
@@ -285,8 +313,8 @@ func runSeriesStatus(args []string, stdout, stderr io.Writer) int {
 	name := fs.String("name", "", "canonical state subdir name")
 	outDir := fs.String("out-dir", "", "explicit canonical output directory")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := parseFlags(fs, args, stderr); err != nil {
-		return 2
+	if code := parseFlags(fs, args, stderr); code != 0 {
+		return code
 	}
 	if fs.NArg() > 0 {
 		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series status takes no positional arguments", nil))
@@ -325,8 +353,8 @@ func runSeriesStop(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.SeriesID, "series-id", "", "expected series_id (defaults to recorded series.json)")
 	fs.DurationVar(&cfg.Timeout, "timeout", cameracapture.DefaultStopTimeout, "maximum wait for graceful stop and lock release")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := parseFlags(fs, args, stderr); err != nil {
-		return 2
+	if code := parseFlags(fs, args, stderr); code != 0 {
+		return code
 	}
 	if fs.NArg() > 0 {
 		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series stop takes no positional arguments", nil))

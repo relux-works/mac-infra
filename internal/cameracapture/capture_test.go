@@ -58,17 +58,25 @@ func TestMarkerAwareJPEGSplitterAndBounds(t *testing.T) {
 	}
 
 	// Oversized JPEG SOF0 header (8000x4100 = 32,800,000 > 32,000,000 exact pixel cap)
-	// MUST be rejected by DecodeConfig BEFORE full pixel allocation!
-	oversizedHeader := []byte{
-		0xFF, 0xD8,
-		0xFF, 0xC0, 0x00, 0x0B, 0x08,
-		byte(4100 >> 8), byte(4100 & 0xFF), // height = 4100
-		byte(8000 >> 8), byte(8000 & 0xFF), // width  = 8000
-		0x01, 0x01, 0x11, 0x00,
-		0xFF, 0xD9,
+	// patched from a real valid JPEG so jpeg.DecodeConfig succeeds and DecodeBoundedJPEG
+	// MUST reject specifically at the pixel-ceiling bounds check BEFORE full decode!
+	oversizedHeader := append([]byte(nil), j1...)
+	patchedSOF := false
+	for i := 0; i+9 < len(oversizedHeader); i++ {
+		if oversizedHeader[i] == 0xFF && oversizedHeader[i+1] == 0xC0 {
+			oversizedHeader[i+5] = byte(4100 >> 8)
+			oversizedHeader[i+6] = byte(4100 & 0xFF)
+			oversizedHeader[i+7] = byte(8000 >> 8)
+			oversizedHeader[i+8] = byte(8000 & 0xFF)
+			patchedSOF = true
+			break
+		}
 	}
-	if _, _, _, err := DecodeBoundedJPEG(oversizedHeader); ErrorCodeOf(err) != CodeFrameDecodeFailed {
-		t.Fatalf("8000x4100 header (>32MP) got %v, want frame_decode_failed", err)
+	if !patchedSOF {
+		t.Fatal("failed to locate SOF0 marker in fixture JPEG")
+	}
+	if _, _, _, err := DecodeBoundedJPEG(oversizedHeader); err == nil || ErrorCodeOf(err) != CodeFrameDecodeFailed || !strings.Contains(err.Error(), "exceed safe bounds") {
+		t.Fatalf("8000x4100 header (>32MP) got %v, want frame_decode_failed with 'exceed safe bounds'", err)
 	}
 	// Exact ParseSize & warmup-frames boundaries.
 	if w, h, err := ParseSize("8000x4000"); err != nil || w != 8000 || h != 4000 {
@@ -307,7 +315,8 @@ exit 0
 		t.Fatalf("silent pixfmt swap got %v, want format_mismatch/2", err)
 	}
 
-	// Capture-level stdout overflow (> MaxJPEGStreamBytes = 32 MiB) MUST fail closed with frame_decode_failed.
+	// Capture-level stdout overflow (> MaxJPEGStreamBytes = 32 MiB) MUST fail specifically
+	// at res.StdoutTruncated (NOT JPEG marker parsing!).
 	overflowFake := writeExecScript(t, dir, "overflow-stdout", `
 echo "[AVFoundation indev @ 0x1] 'Bench Cam 4K' opened" >&2
 echo "Input #0, avfoundation, from 'Bench Cam 4K:none':" >&2
@@ -318,8 +327,24 @@ exit 0
 	cfgOver := cfg
 	cfgOver.FFmpegPath = overflowFake
 	cfgOver.WarmupFrames = 0
-	if _, err := CaptureSingleShot(context.Background(), cfgOver, inv, dev, false); ErrorCodeOf(err) != CodeFrameDecodeFailed {
-		t.Fatalf("stdout overflow got %v, want frame_decode_failed", err)
+	if _, err := CaptureSingleShot(context.Background(), cfgOver, inv, dev, false); err == nil || ErrorCodeOf(err) != CodeFrameDecodeFailed || !strings.Contains(err.Error(), "exceeded maximum JPEG stream cap") {
+		t.Fatalf("stdout overflow got %v, want frame_decode_failed at stdout cap", err)
+	}
+
+	// Missing Input #0 dimensions when explicit --size is requested MUST fail format_mismatch/2
+	// even if decoded JPEG happens to match 160x90.
+	noDimFake := writeExecScript(t, dir, "nodim-stdout", fmt.Sprintf(`
+echo "[AVFoundation indev @ 0x1] 'Bench Cam 4K' opened" >&2
+echo "Input #0, avfoundation, from 'Bench Cam 4K:none':" >&2
+echo "  Stream #0:0: Video: rawvideo, uyvy422, 30 fps" >&2
+/bin/cat %q
+exit 0
+`, filepath.Join(dir, "f1.jpg")))
+	cfgNoDim := cfg
+	cfgNoDim.FFmpegPath = noDimFake
+	cfgNoDim.WarmupFrames = 0
+	if _, err := CaptureSingleShot(context.Background(), cfgNoDim, inv, dev, false); err == nil || ErrorCodeOf(err) != CodeFormatMismatch || ExitCodeOf(err) != 2 {
+		t.Fatalf("missing Input #0 dims got %v, want format_mismatch/2", err)
 	}
 }
 

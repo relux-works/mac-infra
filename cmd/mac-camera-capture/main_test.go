@@ -136,6 +136,20 @@ exit 1
 	if code := run([]string{"devices", "--json", "--ffmpeg", fake}, failingWriter{}, &errBuf); code != 1 {
 		t.Fatalf("stdout write failure exit=%d, want 1", code)
 	}
+	// Failing stdout on help MUST return exit 1.
+	if code := run([]string{"help"}, failingWriter{}, &errBuf); code != 1 {
+		t.Fatalf("help write failure exit=%d, want 1", code)
+	}
+	// `series --json` without subcommand MUST emit JSON invalid_args and exit 2.
+	errBuf.Reset()
+	if code := run([]string{"series", "--json"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) {
+		t.Fatalf("series --json: code=%d err=%q", code, errBuf.String())
+	}
+	// Explicit nonpositive --hook-timeout without --on-frame MUST fail closed invalid_args/2.
+	errBuf.Reset()
+	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--out-dir", filepath.Join(dir, "s-ht"), "--hook-timeout", "0s"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) {
+		t.Fatalf("series start --hook-timeout 0s: code=%d err=%q", code, errBuf.String())
+	}
 }
 
 // TestZeroExternalRuntimeSurface enforces MB-CAM-001 across all non-test Go source

@@ -39,10 +39,11 @@ const (
 	DefaultMinRetain       = 10
 	MinMaxBytes            = int64(4096)
 
-	MaxJPEGStreamBytes = 32 << 20 // 32 MiB stdout cap for FFmpeg pipe:1
-	MaxFFmpegStderr    = 256 << 10
-	MaxHookOutputBytes = 64 << 10
-	MaxImageDimension  = 8192
+	MaxJPEGStreamBytes   = 32 << 20 // 32 MiB stdout cap for FFmpeg pipe:1
+	MaxFFmpegStderr      = 256 << 10
+	MaxHookOutputBytes   = 64 << 10
+	MaxManifestJSONBytes = 4 << 20 // 4 MiB shared read/write cap for manifests and publish-intent
+	MaxImageDimension    = 8192
 	MaxImagePixels     = 32_000_000 // exact 32 MP ceiling per SPEC-008
 	MaxWarmupFrames    = 300
 	MaxControlLineSize = 4096
@@ -142,6 +143,9 @@ func (e *Error) ExitCode() int {
 }
 
 func ErrorCodeOf(err error) Code {
+	if err == nil {
+		return ""
+	}
 	var ce *Error
 	if errors.As(err, &ce) && ce.Code != "" {
 		return ce.Code
@@ -210,9 +214,10 @@ type CaptureConfig struct {
 }
 
 type HookConfig struct {
-	Path    string        `json:"path,omitempty"`
-	Args    []string      `json:"args,omitempty"`
-	Timeout time.Duration `json:"timeout"`
+	Path       string        `json:"path,omitempty"`
+	Args       []string      `json:"args,omitempty"`
+	Timeout    time.Duration `json:"timeout"`
+	TimeoutSet bool          `json:"timeout_set,omitempty"`
 }
 
 type DiffConfig struct {
@@ -571,8 +576,16 @@ func ValidateSeriesConfig(c *SeriesConfig) error {
 		if c.Hook.Timeout <= 0 || c.Hook.Timeout > 5*time.Minute {
 			return NewError(CodeInvalidArgs, "--hook-timeout must be in (0, 5m]", nil)
 		}
-	} else if len(c.Hook.Args) > 0 {
-		return NewError(CodeInvalidArgs, "--on-frame-arg requires --on-frame", nil)
+	} else {
+		if len(c.Hook.Args) > 0 {
+			return NewError(CodeInvalidArgs, "--on-frame-arg requires --on-frame", nil)
+		}
+		if c.Hook.TimeoutSet && (c.Hook.Timeout <= 0 || c.Hook.Timeout > 5*time.Minute) {
+			return NewError(CodeInvalidArgs, "--hook-timeout must be in (0, 5m]", nil)
+		}
+		if c.Hook.Timeout < 0 {
+			return NewError(CodeInvalidArgs, "--hook-timeout must be > 0", nil)
+		}
 	}
 	if _, err := ControlSocketPath(c.Capture.OutDir); err != nil {
 		return err

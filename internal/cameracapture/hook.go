@@ -114,9 +114,10 @@ func (w *HookWorker) Enqueue(ev FrameEvent) bool {
 	return true
 }
 
-// Close stops accepting new events, drops any undispatched pending event, and
-// waits for any currently executing hook (canceled via lifeCtx) to exit and be reaped.
-func (w *HookWorker) Close() {
+// StopAccepting immediately prevents new event admission and drops any
+// undispatched pending event WITHOUT blocking on any currently executing hook.
+// Safe to call under the supervisor lifecycle mutex before canceling lifeCtx.
+func (w *HookWorker) StopAccepting() {
 	if w == nil {
 		return
 	}
@@ -129,6 +130,15 @@ func (w *HookWorker) Close() {
 	case w.notify <- struct{}{}:
 	default:
 	}
+}
+
+// Close stops accepting new events, drops any undispatched pending event, and
+// waits for any currently executing hook (canceled via lifeCtx) to exit and be reaped.
+func (w *HookWorker) Close() {
+	if w == nil {
+		return
+	}
+	w.StopAccepting()
 	w.wg.Wait()
 }
 

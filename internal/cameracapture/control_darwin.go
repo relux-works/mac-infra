@@ -134,25 +134,28 @@ func ListenControl(outFD int, canonOutDir string, handler ControlHandler) (*Cont
 		var boundSt unix.Stat_t
 		if err := unix.Fstatat(outFD, controlSockName, &boundSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			_ = unixLn.Close()
-			return NewError(CodeStorageError, "fstatat newly bound control.sock", err)
+			return NewError(CodeStorageError, "fstatat newly bound control.sock (socket cleanup indeterminate)", err)
 		}
 		if err := unix.Fchmodat(outFD, controlSockName, 0o600, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			_ = unixLn.Close()
-			_ = unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
-			return NewError(CodeStorageError, "fchmodat control.sock 0600", err)
+			uErr := unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
+			return NewError(CodeStorageError, "fchmodat control.sock 0600", errors.Join(err, uErr))
 		}
 		if err := unix.Fstatat(outFD, controlSockName, &sockSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			_ = unixLn.Close()
-			_ = unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
-			return NewError(CodeStorageError, "fstatat chmodded control.sock", err)
+			uErr := unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
+			return NewError(CodeStorageError, "fstatat chmodded control.sock", errors.Join(err, uErr))
 		}
 		if err := checkExactSocketCustody(sockSt, controlSockName); err != nil || sockSt.Dev != boundSt.Dev || sockSt.Ino != boundSt.Ino {
 			_ = unixLn.Close()
-			_ = unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
+			uErr := unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
 			if err != nil {
+				if uErr != nil {
+					return NewError(ErrorCodeOf(err), err.Error(), uErr)
+				}
 				return err
 			}
-			return NewError(CodeUnsafePath, "control.sock inode changed during bind", nil)
+			return NewError(CodeUnsafePath, "control.sock inode changed during bind", uErr)
 		}
 		ul = unixLn
 		return nil
@@ -284,14 +287,19 @@ func DialControl(outFD int, canonOutDir string, req ControlRequest, deadline tim
 	if err := checkExactSocketCustody(st, controlSockName); err != nil {
 		return resp, err
 	}
-	dialTimeout := rem
-	if dialTimeout > 2*time.Second {
-		dialTimeout = 2 * time.Second
-	}
 
 	var conn net.Conn
 	err := withPinnedWorkingDir(outFD, func() error {
-		c, err := net.DialTimeout("unix", controlSockName, dialTimeout)
+		now := time.Now()
+		if !now.Before(deadline) {
+			return NewError(CodeStopTimeout, "control socket deadline expired before dial", nil)
+		}
+		dialDeadline := deadline
+		if maxDial := now.Add(2 * time.Second); maxDial.Before(dialDeadline) {
+			dialDeadline = maxDial
+		}
+		d := net.Dialer{Deadline: dialDeadline}
+		c, err := d.Dial("unix", controlSockName)
 		if err != nil {
 			return err
 		}
@@ -303,10 +311,12 @@ func DialControl(outFD int, canonOutDir string, req ControlRequest, deadline tim
 	}
 	defer conn.Close()
 
-	if time.Until(deadline) <= 0 {
+	if !time.Now().Before(deadline) {
 		return resp, NewError(CodeStopTimeout, "control socket deadline expired after dial", nil)
 	}
-	_ = conn.SetDeadline(deadline)
+	if err := conn.SetDeadline(deadline); err != nil {
+		return resp, NewError(CodeStorageError, "set control socket deadline", err)
+	}
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return resp, NewError(CodeInvalidArgs, "marshal control request", err)
