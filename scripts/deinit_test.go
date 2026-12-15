@@ -230,6 +230,42 @@ func TestSetupInstallsAndDeinitRemovesJavaTruststore(t *testing.T) {
 	t.Fatal("deinit removal list omits mac-java-truststore")
 }
 
+// Claim: mac-camera-capture is selectable, built with common flags, ad-hoc signed with
+// works.relux.mac-camera-capture, published, linked, reported, and removed by deinit
+// without executing live launchctl commands.
+func TestSetupAndDeinitIncludeCameraCapture(t *testing.T) {
+	setup, err := os.ReadFile("setup.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(setup)
+	if strings.Count(src, `"mac-camera-capture"`) < 2 {
+		t.Fatal("setup.sh must list mac-camera-capture in both ALL_BINARIES and BUILT_BINARIES")
+	}
+	for _, want := range []string{
+		`if selected mac-camera-capture; then`,
+		`go -C "$PROJECT_ROOT" build -trimpath -ldflags "$LDFLAGS" -o "$STAGE_DIR/mac-camera-capture" ./cmd/mac-camera-capture`,
+		`/usr/bin/codesign --force --sign - --identifier works.relux.mac-camera-capture "$STAGE_DIR/mac-camera-capture"`,
+		`/usr/bin/codesign --verify --strict "$STAGE_DIR/mac-camera-capture"`,
+		`ln -sf "$BUILD_DIR/mac-camera-capture" "$BIN_DIR/mac-camera-capture"`,
+		`echo "  $BIN_DIR/mac-camera-capture -> $BUILD_DIR/mac-camera-capture"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("setup.sh missing %q", want)
+		}
+	}
+	deinit, err := os.ReadFile("deinit.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(deinit), "\n") {
+		if strings.HasPrefix(line, "rm -f ") && strings.Contains(line, `"$BIN_DIR/mac-camera-capture"`) {
+			return
+		}
+	}
+	t.Fatal("deinit.sh removal list omits mac-camera-capture")
+}
+
 // Missing heartbeat CLI refuses deinit before deleting the installed netnone
 // link or the heartbeat plist. The fake-backed success case is the control.
 func TestDeinitRefusesMissingHeartbeatCLI(t *testing.T) {

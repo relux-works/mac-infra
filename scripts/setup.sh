@@ -107,6 +107,7 @@ ALL_BINARIES=(
   "mac-netnone"
   "mac-java-truststore"
   "mac-firewall"
+  "mac-camera-capture"
   "mac-keyvault"
   "mac-keyvault-kek"
 )
@@ -336,6 +337,12 @@ if selected mac-firewall; then
   echo "Building mac-firewall..."
   go -C "$PROJECT_ROOT" build -trimpath -ldflags "$LDFLAGS" -o "$STAGE_DIR/mac-firewall" ./cmd/mac-firewall
 fi
+if selected mac-camera-capture; then
+  echo "Building mac-camera-capture..."
+  go -C "$PROJECT_ROOT" build -trimpath -ldflags "$LDFLAGS" -o "$STAGE_DIR/mac-camera-capture" ./cmd/mac-camera-capture
+  /usr/bin/codesign --force --sign - --identifier works.relux.mac-camera-capture "$STAGE_DIR/mac-camera-capture"
+  /usr/bin/codesign --verify --strict "$STAGE_DIR/mac-camera-capture"
+fi
 if [[ "$KEYVAULT_DECISION" == build ]]; then
   KEYVAULT_DECISION="$("$SCRIPT_DIR/keyvault-build-guard.sh" "$BUILD_DIR/mac-keyvault" "$REBUILD_KEYVAULT")"
 fi
@@ -381,6 +388,7 @@ BUILT_BINARIES=(
   "mac-netnone"
   "mac-java-truststore"
   "mac-firewall"
+  "mac-camera-capture"
 )
 SELECTED_BUILDS=()
 for name in "${BUILT_BINARIES[@]}"; do
@@ -483,6 +491,9 @@ fi
 if selected mac-firewall; then
   ln -sf "$BUILD_DIR/mac-firewall" "$BIN_DIR/mac-firewall"
 fi
+if selected mac-camera-capture; then
+  ln -sf "$BUILD_DIR/mac-camera-capture" "$BIN_DIR/mac-camera-capture"
+fi
 # An installed mac-keyvault that points at another checkout's binary is kept
 # unless a rebuild was requested: its keys trust that binary.
 if selected mac-keyvault; then
@@ -560,6 +571,9 @@ if selected mac-java-truststore; then
 fi
 if selected mac-firewall; then
   echo "  $BIN_DIR/mac-firewall -> $BUILD_DIR/mac-firewall"
+fi
+if selected mac-camera-capture; then
+  echo "  $BIN_DIR/mac-camera-capture -> $BUILD_DIR/mac-camera-capture"
 fi
 if selected mac-keyvault; then
   echo "  $BIN_DIR/mac-keyvault    -> $BUILD_DIR/mac-keyvault"
