@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,25 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+const publishIntentName = "publish-intent.json"
+
+var provenTempPattern = regexp.MustCompile(`^\.(full|prev|manifest|intent)-[0-9a-f]{16}$`)
+
+type prunePairRef struct {
+	FullName    string `json:"full_name"`
+	PreviewName string `json:"preview_name"`
+}
+
+type publishIntent struct {
+	SeriesID    string         `json:"series_id"`
+	Seq         int64          `json:"seq"`
+	FullName    string         `json:"full_name"`
+	PreviewName string         `json:"preview_name"`
+	TmpFull     string         `json:"tmp_full"`
+	TmpPreview  string         `json:"tmp_preview"`
+	PrunePairs  []prunePairRef `json:"prune_pairs,omitempty"`
+}
 
 type DirStore struct {
 	OutDir   string
@@ -102,7 +122,6 @@ func isDangerousRoot(cleanPath string) bool {
 			return true
 		}
 	}
-	// Reject /Volumes/<vol> mount roots themselves.
 	if strings.HasPrefix(cleanPath, "/Volumes/") {
 		rest := strings.TrimPrefix(cleanPath, "/Volumes/")
 		if !strings.Contains(rest, "/") {
@@ -149,9 +168,6 @@ func expandTrustedSystemPrefix(cleanPath string) (string, error) {
 	return cleanPath, nil
 }
 
-// CanonicalizeOutDir validates --out-dir cleanly BEFORE owned-FD traversal:
-// refuses dangerous roots, rejects --out-dir itself being a symlink, expands
-// only verified root-owned /tmp and /var prefixes, and revalidates exclusions.
 func CanonicalizeOutDir(raw string) (string, error) {
 	if err := ValidateCredentials(); err != nil {
 		return "", err
@@ -180,6 +196,17 @@ func CanonicalizeOutDir(raw string) (string, error) {
 		return "", NewError(CodeInvalidOutDir, fmt.Sprintf("refusing dangerous canonical --out-dir %q", expanded), nil)
 	}
 	return expanded, nil
+}
+
+func checkIntermediateDir(fd int, path string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return NewError(CodeStorageError, fmt.Sprintf("fstat %s", path), err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return NewError(CodeUnsafePath, fmt.Sprintf("%s is not a directory", path), nil)
+	}
+	return nil
 }
 
 func checkExactDirCustody(fd int, path string) error {
@@ -216,8 +243,8 @@ func checkExactFileCustody(st unix.Stat_t, name string) error {
 }
 
 // walkAndOpenOutDir traverses EVERY path component from pinned "/" via
-// Openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC). Missing components are
-// created with 0700 ONLY when create == true (for user-owned leaf hierarchy).
+// Openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC), fstat-verifying every
+// intermediate directory and distinguishing newly created dirs from EEXIST.
 func walkAndOpenOutDir(canonOutDir string, create bool) (int, error) {
 	if !strings.HasPrefix(canonOutDir, "/") {
 		return -1, NewError(CodeInvalidOutDir, "canonical path must be absolute", nil)
@@ -230,6 +257,10 @@ func walkAndOpenOutDir(canonOutDir string, create bool) (int, error) {
 	curFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, NewError(CodeStorageError, "open root directory", err)
+	}
+	if err := checkIntermediateDir(curFD, "/"); err != nil {
+		_ = unix.Close(curFD)
+		return -1, err
 	}
 	curPath := ""
 
@@ -252,17 +283,13 @@ func walkAndOpenOutDir(canonOutDir string, create bool) (int, error) {
 				return -1, NewError(CodeUnsafePath, fmt.Sprintf("non-directory component at %s", curPath), openErr)
 			}
 			if errors.Is(openErr, unix.ENOENT) && create {
-				// Only create inside an existing directory owned by current UID or /private/tmp.
-				var parentSt unix.Stat_t
-				if fErr := unix.Fstat(curFD, &parentSt); fErr != nil {
-					_ = unix.Close(curFD)
-					return -1, NewError(CodeStorageError, "fstat parent", fErr)
-				}
-				if mkErr := unix.Mkdirat(curFD, part, 0o700); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+				mkErr := unix.Mkdirat(curFD, part, 0o700)
+				if mkErr == nil {
+					createdNow = true
+				} else if !errors.Is(mkErr, unix.EEXIST) {
 					_ = unix.Close(curFD)
 					return -1, NewError(CodeStorageError, fmt.Sprintf("mkdirat %s", curPath), mkErr)
 				}
-				createdNow = true
 				nextFD, openErr = unix.Openat(curFD, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 				if openErr != nil {
 					_ = unix.Close(curFD)
@@ -271,10 +298,13 @@ func walkAndOpenOutDir(canonOutDir string, create bool) (int, error) {
 					}
 					return -1, NewError(CodeStorageError, fmt.Sprintf("openat %s", curPath), openErr)
 				}
-				if err := unix.Fchmod(nextFD, 0o700); err != nil {
-					_ = unix.Close(nextFD)
-					_ = unix.Close(curFD)
-					return -1, NewError(CodeStorageError, fmt.Sprintf("fchmod 0700 %s", curPath), err)
+				// Apply Fchmod ONLY when our Mkdirat actually created the directory.
+				if createdNow {
+					if err := unix.Fchmod(nextFD, 0o700); err != nil {
+						_ = unix.Close(nextFD)
+						_ = unix.Close(curFD)
+						return -1, NewError(CodeStorageError, fmt.Sprintf("fchmod 0700 %s", curPath), err)
+					}
 				}
 			} else {
 				_ = unix.Close(curFD)
@@ -288,6 +318,11 @@ func walkAndOpenOutDir(canonOutDir string, create bool) (int, error) {
 		curFD = nextFD
 		if isLeaf || createdNow {
 			if err := checkExactDirCustody(curFD, curPath); err != nil {
+				_ = unix.Close(curFD)
+				return -1, err
+			}
+		} else {
+			if err := checkIntermediateDir(curFD, curPath); err != nil {
 				_ = unix.Close(curFD)
 				return -1, err
 			}
@@ -315,7 +350,6 @@ func OpenRootAndLock(rawOutDir string, create bool) (*DirStore, error) {
 		tmpFD:    -1,
 	}
 
-	// Open or create stable, non-inherited series.lock (NEVER unlinked).
 	lockFD, created, err := openLockFile(outFD)
 	if err != nil {
 		store.Close()
@@ -327,7 +361,10 @@ func OpenRootAndLock(rawOutDir string, create bool) (*DirStore, error) {
 			store.Close()
 			return nil, NewError(CodeStorageError, "fchmod series.lock", err)
 		}
-		_ = unix.Fsync(outFD)
+		if err := unix.Fsync(outFD); err != nil {
+			store.Close()
+			return nil, NewError(CodeStorageError, "fsync out dir after series.lock", err)
+		}
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(lockFD, &st); err != nil {
@@ -360,7 +397,14 @@ func openLockFile(outFD int) (fd int, created bool, err error) {
 		}
 		return -1, false, NewError(CodeStorageError, "open series.lock", err)
 	}
-	fd, err = unix.Openat(outFD, "series.lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	var st unix.Stat_t
+	if sErr := unix.Fstatat(outFD, "series.lock", &st, unix.AT_SYMLINK_NOFOLLOW); sErr != nil {
+		return -1, false, NewError(CodeStorageError, "fstatat series.lock", sErr)
+	}
+	if cErr := checkExactFileCustody(st, "series.lock"); cErr != nil {
+		return -1, false, cErr
+	}
+	fd, err = unix.Openat(outFD, "series.lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return -1, false, NewError(CodeUnsafePath, "series.lock must not be a symlink", err)
@@ -370,8 +414,6 @@ func openLockFile(outFD int) (fd int, created bool, err error) {
 	return fd, false, nil
 }
 
-// OpenRootReadOnly opens an existing canonical output directory without creating
-// subdirectories or mutating files (used by series status / series stop).
 func OpenRootReadOnly(rawOutDir string) (*DirStore, error) {
 	canon, err := CanonicalizeOutDir(rawOutDir)
 	if err != nil {
@@ -390,10 +432,18 @@ func OpenRootReadOnly(rawOutDir string) (*DirStore, error) {
 	}, nil
 }
 
-// ProbeLock checks whether series.lock is currently held by another process
-// without holding the lock across return. Returns held=true if locked elsewhere.
 func (s *DirStore) ProbeLock() (held bool, err error) {
-	fd, err := unix.Openat(s.outFD, "series.lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	var st unix.Stat_t
+	if err := unix.Fstatat(s.outFD, "series.lock", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, NewError(CodeStorageError, "fstatat series.lock", err)
+	}
+	if err := checkExactFileCustody(st, "series.lock"); err != nil {
+		return false, err
+	}
+	fd, err := unix.Openat(s.outFD, "series.lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return false, nil
@@ -404,11 +454,11 @@ func (s *DirStore) ProbeLock() (held bool, err error) {
 		return false, NewError(CodeStorageError, "open series.lock for probe", err)
 	}
 	defer unix.Close(fd)
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	var fSt unix.Stat_t
+	if err := unix.Fstat(fd, &fSt); err != nil {
 		return false, NewError(CodeStorageError, "fstat series.lock", err)
 	}
-	if err := checkExactFileCustody(st, "series.lock"); err != nil {
+	if err := checkExactFileCustody(fSt, "series.lock"); err != nil {
 		return false, err
 	}
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
@@ -421,6 +471,14 @@ func (s *DirStore) ProbeLock() (held bool, err error) {
 	return false, nil
 }
 
+func (s *DirStore) HasControlSocket() bool {
+	var st unix.Stat_t
+	if err := unix.Fstatat(s.outFD, controlSockName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return false
+	}
+	return st.Mode&unix.S_IFMT == unix.S_IFSOCK && st.Uid == uint32(os.Getuid()) && st.Mode&0o7777 == 0o600
+}
+
 func openOwnedSubdir(parentFD int, name string) (int, error) {
 	created := false
 	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -431,10 +489,12 @@ func openOwnedSubdir(parentFD int, name string) (int, error) {
 		if !errors.Is(err, unix.ENOENT) {
 			return -1, NewError(CodeStorageError, fmt.Sprintf("openat %s", name), err)
 		}
-		if mkErr := unix.Mkdirat(parentFD, name, 0o700); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+		mkErr := unix.Mkdirat(parentFD, name, 0o700)
+		if mkErr == nil {
+			created = true
+		} else if !errors.Is(mkErr, unix.EEXIST) {
 			return -1, NewError(CodeStorageError, fmt.Sprintf("mkdirat %s", name), mkErr)
 		}
-		created = true
 		fd, err = unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			if errors.Is(err, unix.ELOOP) {
@@ -442,9 +502,11 @@ func openOwnedSubdir(parentFD int, name string) (int, error) {
 			}
 			return -1, NewError(CodeStorageError, fmt.Sprintf("openat created %s", name), err)
 		}
-		if err := unix.Fchmod(fd, 0o700); err != nil {
-			_ = unix.Close(fd)
-			return -1, NewError(CodeStorageError, fmt.Sprintf("fchmod 0700 %s", name), err)
+		if created {
+			if err := unix.Fchmod(fd, 0o700); err != nil {
+				_ = unix.Close(fd)
+				return -1, NewError(CodeStorageError, fmt.Sprintf("fchmod 0700 %s", name), err)
+			}
 		}
 	}
 	if err := checkExactDirCustody(fd, name); err != nil {
@@ -452,16 +514,14 @@ func openOwnedSubdir(parentFD int, name string) (int, error) {
 		return -1, err
 	}
 	if created {
-		_ = unix.Fsync(parentFD)
+		if err := unix.Fsync(parentFD); err != nil {
+			_ = unix.Close(fd)
+			return -1, NewError(CodeStorageError, fmt.Sprintf("fsync parent after %s", name), err)
+		}
 	}
 	return fd, nil
 }
 
-// InitSubdirsAndReconcile MUST only be called while holding series.lock.
-// It initializes frames/ and .tmp/ (0700) and reconciles interrupted writes:
-//  1. Removes all leftover files in .tmp/ (dropping any crashed Linkat Nlink==2 alias to 1).
-//  2. Removes incomplete half-pairs and uncommitted complete pairs strictly newer than latest.json.
-//  3. Finishes interrupted over-cap pruning against ret while preserving committed latest.json.
 func (s *DirStore) InitSubdirsAndReconcile(ret RetentionConfig) error {
 	if !s.locked {
 		return NewError(CodeStorageError, "InitSubdirsAndReconcile requires series.lock", nil)
@@ -505,15 +565,15 @@ type framePair struct {
 	previewName  string
 	fullBytes    int64
 	previewBytes int64
-	mtimeNano    int64
 	hasFull      bool
 	hasPreview   bool
 }
 
 func (p framePair) totalBytes() int64 { return p.fullBytes + p.previewBytes }
+func (p framePair) complete() bool    { return p.hasFull && p.hasPreview }
 
-func (p framePair) complete() bool { return p.hasFull && p.hasPreview }
-
+// compareFramePairs enforces ONE consistent, strictly transitive total order
+// across all frame pairs: (idTime, seriesID, seq).
 func compareFramePairs(a, b framePair) int {
 	if !a.idTime.Equal(b.idTime) {
 		if a.idTime.Before(b.idTime) {
@@ -521,25 +581,19 @@ func compareFramePairs(a, b framePair) int {
 		}
 		return 1
 	}
-	if a.seriesID == b.seriesID {
-		if a.seq < b.seq {
-			return -1
-		}
-		if a.seq > b.seq {
-			return 1
-		}
-		return 0
+	if cmp := strings.Compare(a.seriesID, b.seriesID); cmp != 0 {
+		return cmp
 	}
-	if a.mtimeNano != b.mtimeNano {
-		if a.mtimeNano < b.mtimeNano {
-			return -1
-		}
+	if a.seq < b.seq {
+		return -1
+	}
+	if a.seq > b.seq {
 		return 1
 	}
-	return strings.Compare(a.seriesID, b.seriesID)
+	return 0
 }
 
-func (s *DirStore) scanFramePairs() ([]framePair, error) {
+func (s *DirStore) scanFramePairsStrict() ([]framePair, error) {
 	names, err := readDirNamesFromFD(s.framesFD)
 	if err != nil {
 		return nil, NewError(CodeStorageError, "readdir frames", err)
@@ -552,7 +606,7 @@ func (s *DirStore) scanFramePairs() ([]framePair, error) {
 	for _, name := range names {
 		m := frameFilePattern.FindStringSubmatch(name)
 		if m == nil {
-			// Never touch unrecognized files in frames/.
+			// Preserve unrecognized operator files untouched.
 			continue
 		}
 		sid := m[1]
@@ -563,10 +617,10 @@ func (s *DirStore) scanFramePairs() ([]framePair, error) {
 		kind := m[3]
 		var st unix.Stat_t
 		if err := unix.Fstatat(s.framesFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			continue
+			return nil, NewError(CodeStorageError, fmt.Sprintf("fstatat frame %s", name), err)
 		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Getuid()) {
-			continue
+		if err := checkExactFileCustody(st, "frames/"+name); err != nil {
+			return nil, err
 		}
 		k := key{sid: sid, seq: seq}
 		p := byKey[k]
@@ -574,10 +628,6 @@ func (s *DirStore) scanFramePairs() ([]framePair, error) {
 			idT, _ := ParseSeriesIDTime(sid)
 			p = &framePair{seriesID: sid, seq: seq, idTime: idT}
 			byKey[k] = p
-		}
-		mt := st.Mtim.Nano()
-		if mt > p.mtimeNano {
-			p.mtimeNano = mt
 		}
 		if kind == "full" {
 			p.fullName = name
@@ -599,45 +649,218 @@ func (s *DirStore) scanFramePairs() ([]framePair, error) {
 	return out, nil
 }
 
+func unlinkIfExists(dirFD int, name string) (bool, error) {
+	err := unix.Unlinkat(dirFD, name, 0)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	return false, NewError(CodeStorageError, fmt.Sprintf("unlinkat %s", name), err)
+}
+
+func (s *DirStore) readOwnedJSONFromFD(dirFD int, name string, dst any) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return os.ErrNotExist
+		}
+		return NewError(CodeStorageError, fmt.Sprintf("fstatat %s", name), err)
+	}
+	// Reject non-regular files (e.g. FIFO, symlink, dir) BEFORE opening so reads never block.
+	if err := checkExactFileCustody(st, name); err != nil {
+		return err
+	}
+	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return os.ErrNotExist
+		}
+		if errors.Is(err, unix.ELOOP) {
+			return NewError(CodeUnsafePath, fmt.Sprintf("%s must not be a symlink", name), err)
+		}
+		return NewError(CodeStorageError, fmt.Sprintf("open %s", name), err)
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	var fSt unix.Stat_t
+	if err := unix.Fstat(fd, &fSt); err != nil {
+		return NewError(CodeStorageError, fmt.Sprintf("fstat %s", name), err)
+	}
+	if err := checkExactFileCustody(fSt, name); err != nil {
+		return err
+	}
+	if fSt.Dev != st.Dev || fSt.Ino != st.Ino {
+		return NewError(CodeUnsafePath, fmt.Sprintf("%s identity changed during open", name), nil)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return NewError(CodeStorageError, fmt.Sprintf("read %s", name), err)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return NewError(CodeStorageError, fmt.Sprintf("decode %s", name), err)
+	}
+	return nil
+}
+
+func (s *DirStore) writePublishIntent(intent publishIntent) error {
+	data, err := json.Marshal(intent)
+	if err != nil {
+		return NewError(CodeStorageError, "marshal publish-intent", err)
+	}
+	data = append(data, '\n')
+	tmpName, err := s.writeTempFile("intent", data)
+	if err != nil {
+		return err
+	}
+	if err := unix.Renameat(s.tmpFD, tmpName, s.tmpFD, publishIntentName); err != nil {
+		_, _ = unlinkIfExists(s.tmpFD, tmpName)
+		return NewError(CodeStorageError, "renameat publish-intent", err)
+	}
+	if err := unix.Fsync(s.tmpFD); err != nil {
+		return NewError(CodeStorageError, "fsync .tmp after publish-intent", err)
+	}
+	return nil
+}
+
+// Reconcile recovers from interrupted publications under series.lock:
+//  1. Fails closed on corrupt/unreadable latest.json (NEVER destroys committed history).
+//  2. Cleans proven staging temp files (dropping crashed Linkat Nlink==2 aliases back to 1)
+//     while preserving any unrecognized files in .tmp/.
+//  3. Resolves .tmp/publish-intent.json deterministically:
+//     - If latest.json matches intent -> completes interrupted pruning from intent.PrunePairs.
+//     - If latest.json does not match intent -> unlinks uncommitted intent frame pair only.
+//  4. Strictly verifies custody (0600, uid, Nlink==1) of all recognized frames/, removes
+//     incomplete half-pairs not referenced by latest.json, and finishes over-cap pruning.
 func (s *DirStore) Reconcile(ret RetentionConfig) error {
-	// 1. Clean all regular/temporary files in .tmp/ first so any crashed
-	// Linkat-before-Unlinkat alias drops frames/* back to Nlink==1.
+	// 1. Load committed latest.json; fail closed on ANY non-ENOENT read/decode/custody error!
+	latest, latestErr := s.ReadLatest()
+	if latestErr != nil {
+		if !errors.Is(latestErr, os.ErrNotExist) {
+			return latestErr
+		}
+		latest = nil
+	} else if latest.Schema != SchemaLatest || latest.SeriesID == "" || latest.Seq < 1 || latest.FullPath == "" || latest.PreviewPath == "" {
+		return NewError(CodeStorageError, "latest.json failed schema/identity validation; refusing destructive recovery", nil)
+	}
+
+	// Validate series.json if present (do not discard read/custody/schema errors).
+	if ser, sErr := s.ReadSeries(); sErr != nil {
+		if !errors.Is(sErr, os.ErrNotExist) {
+			return sErr
+		}
+	} else if ser.Schema != SchemaSeries || ser.SeriesID == "" {
+		return NewError(CodeStorageError, "series.json failed schema/identity validation", nil)
+	}
+
+	// 2. Load optional publish-intent.json BEFORE cleaning .tmp/.
+	var intent *publishIntent
+	var parsedIntent publishIntent
+	if iErr := s.readOwnedJSONFromFD(s.tmpFD, publishIntentName, &parsedIntent); iErr == nil {
+		if parsedIntent.SeriesID == "" || parsedIntent.Seq < 1 || !frameFilePattern.MatchString(parsedIntent.FullName) || !frameFilePattern.MatchString(parsedIntent.PreviewName) {
+			return NewError(CodeStorageError, "publish-intent.json failed schema validation", nil)
+		}
+		intent = &parsedIntent
+	} else if !errors.Is(iErr, os.ErrNotExist) {
+		return iErr
+	}
+
+	// 3. Remove ONLY proven staging files in .tmp/ (drops crashed Linkat Nlink==2 back to 1).
 	tmpNames, err := readDirNamesFromFD(s.tmpFD)
 	if err != nil {
 		return NewError(CodeStorageError, "readdir .tmp", err)
 	}
 	tmpChanged := false
 	for _, name := range tmpNames {
-		var st unix.Stat_t
-		if err := unix.Fstatat(s.tmpFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if !provenTempPattern.MatchString(name) {
 			continue
 		}
-		if st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == uint32(os.Getuid()) {
-			_ = unix.Unlinkat(s.tmpFD, name, 0)
-			tmpChanged = true
+		var st unix.Stat_t
+		if err := unix.Fstatat(s.tmpFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return NewError(CodeStorageError, fmt.Sprintf("fstatat .tmp/%s", name), err)
 		}
+		if st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == uint32(os.Getuid()) {
+			removed, uErr := unlinkIfExists(s.tmpFD, name)
+			if uErr != nil {
+				return uErr
+			}
+			tmpChanged = tmpChanged || removed
+		}
+	}
+
+	framesChanged := false
+	// 4. Resolve authoritative publish-intent.json if present.
+	if intent != nil {
+		if intent.TmpFull != "" && provenTempPattern.MatchString(intent.TmpFull) {
+			if removed, uErr := unlinkIfExists(s.tmpFD, intent.TmpFull); uErr != nil {
+				return uErr
+			} else if removed {
+				tmpChanged = true
+			}
+		}
+		if intent.TmpPreview != "" && provenTempPattern.MatchString(intent.TmpPreview) {
+			if removed, uErr := unlinkIfExists(s.tmpFD, intent.TmpPreview); uErr != nil {
+				return uErr
+			} else if removed {
+				tmpChanged = true
+			}
+		}
+		intentCommitted := latest != nil && latest.SeriesID == intent.SeriesID && latest.Seq == intent.Seq
+		if intentCommitted {
+			// Crash occurred AFTER latest.json committed -> finish interrupted pruning!
+			for _, pr := range intent.PrunePairs {
+				if frameFilePattern.MatchString(pr.FullName) {
+					if removed, uErr := unlinkIfExists(s.framesFD, pr.FullName); uErr != nil {
+						return uErr
+					} else if removed {
+						framesChanged = true
+					}
+				}
+				if frameFilePattern.MatchString(pr.PreviewName) {
+					if removed, uErr := unlinkIfExists(s.framesFD, pr.PreviewName); uErr != nil {
+						return uErr
+					} else if removed {
+						framesChanged = true
+					}
+				}
+			}
+		} else {
+			// Crash occurred BEFORE latest.json committed -> remove uncommitted intent pair only!
+			if frameFilePattern.MatchString(intent.FullName) {
+				if removed, uErr := unlinkIfExists(s.framesFD, intent.FullName); uErr != nil {
+					return uErr
+				} else if removed {
+					framesChanged = true
+				}
+			}
+			if frameFilePattern.MatchString(intent.PreviewName) {
+				if removed, uErr := unlinkIfExists(s.framesFD, intent.PreviewName); uErr != nil {
+					return uErr
+				} else if removed {
+					framesChanged = true
+				}
+			}
+		}
+		if _, uErr := unlinkIfExists(s.tmpFD, publishIntentName); uErr != nil {
+			return uErr
+		}
+		tmpChanged = true
 	}
 	if tmpChanged {
-		_ = unix.Fsync(s.tmpFD)
-	}
-
-	// 2. Load committed latest.json and optional series.json.
-	latest, latestErr := s.ReadLatest()
-	if latestErr != nil && !errors.Is(latestErr, os.ErrNotExist) {
-		var ce *Error
-		if errors.As(latestErr, &ce) && (ce.Code == CodeUnsafePath || ce.Code == CodeUnsafePermissions) {
-			return latestErr
+		if err := unix.Fsync(s.tmpFD); err != nil {
+			return NewError(CodeStorageError, "fsync .tmp during reconcile", err)
 		}
-		latest = nil
 	}
-	prevSeries, _ := s.ReadSeries()
 
-	// 3. Reconcile incomplete half-pairs and uncommitted newer pairs in frames/.
-	pairs, err := s.scanFramePairs()
+	// 5. Strict custody scan of frames/ (now all crashed Linkat aliases are dropped to Nlink==1).
+	pairs, err := s.scanFramePairsStrict()
 	if err != nil {
 		return err
 	}
-	framesChanged := false
 	var committed []framePair
 	for _, p := range pairs {
 		isLatest := latest != nil && p.seriesID == latest.SeriesID && p.seq == latest.Seq
@@ -646,39 +869,25 @@ func (s *DirStore) Reconcile(ret RetentionConfig) error {
 				continue
 			}
 			if p.hasFull {
-				_ = unix.Unlinkat(s.framesFD, p.fullName, 0)
-				framesChanged = true
+				if removed, uErr := unlinkIfExists(s.framesFD, p.fullName); uErr != nil {
+					return uErr
+				} else if removed {
+					framesChanged = true
+				}
 			}
 			if p.hasPreview {
-				_ = unix.Unlinkat(s.framesFD, p.previewName, 0)
-				framesChanged = true
+				if removed, uErr := unlinkIfExists(s.framesFD, p.previewName); uErr != nil {
+					return uErr
+				} else if removed {
+					framesChanged = true
+				}
 			}
-			continue
-		}
-		// Detect complete pair written before crash prior to latest.json commit.
-		uncommitted := false
-		if latest == nil {
-			uncommitted = true
-		} else if p.seriesID == latest.SeriesID && p.seq > latest.Seq {
-			uncommitted = true
-		} else if prevSeries != nil && p.seriesID == prevSeries.SeriesID && p.seriesID != latest.SeriesID && p.seq > prevSeries.LastSeq {
-			uncommitted = true
-		} else if strings.HasPrefix(p.seriesID, "snap-") && p.seriesID != latest.SeriesID {
-			if latestT, ok := ParseSeriesIDTime(latest.SeriesID); ok && p.idTime.After(latestT) {
-				uncommitted = true
-			}
-		}
-		if uncommitted && !isLatest {
-			_ = unix.Unlinkat(s.framesFD, p.fullName, 0)
-			_ = unix.Unlinkat(s.framesFD, p.previewName, 0)
-			framesChanged = true
 			continue
 		}
 		committed = append(committed, p)
 	}
 
-	// 4. Finish interrupted over-cap pruning while preserving committed latest.json
-	// and newest min_retain complete pairs globally.
+	// 6. Enforce current retention bounds on surviving committed pairs.
 	if ret.MinRetain >= 1 && ret.MaxFrames >= ret.MinRetain && ret.MaxBytes >= MinMaxBytes {
 		protectSID := ""
 		var protectSeq int64
@@ -688,13 +897,23 @@ func (s *DirStore) Reconcile(ret RetentionConfig) error {
 		}
 		plan := planRetention(committed, nil, ret, protectSID, protectSeq)
 		for _, del := range plan.toDelete {
-			_ = unix.Unlinkat(s.framesFD, del.fullName, 0)
-			_ = unix.Unlinkat(s.framesFD, del.previewName, 0)
-			framesChanged = true
+			r1, uErr := unlinkIfExists(s.framesFD, del.fullName)
+			if uErr != nil {
+				return uErr
+			}
+			r2, uErr := unlinkIfExists(s.framesFD, del.previewName)
+			if uErr != nil {
+				return uErr
+			}
+			if r1 || r2 {
+				framesChanged = true
+			}
 		}
 	}
 	if framesChanged {
-		_ = unix.Fsync(s.framesFD)
+		if err := unix.Fsync(s.framesFD); err != nil {
+			return NewError(CodeStorageError, "fsync frames during reconcile", err)
+		}
 	}
 	return nil
 }
@@ -795,7 +1014,7 @@ func (s *DirStore) writeTempFile(prefix string, data []byte) (string, error) {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = unix.Unlinkat(s.tmpFD, name, 0)
+			_, _ = unlinkIfExists(s.tmpFD, name)
 		}
 	}()
 	if err := unix.Fchmod(fd, 0o600); err != nil {
@@ -846,7 +1065,7 @@ func (s *DirStore) WriteAtomicJSON(name string, v any) error {
 		return err
 	}
 	if err := unix.Renameat(s.tmpFD, tmpName, s.outFD, name); err != nil {
-		_ = unix.Unlinkat(s.tmpFD, tmpName, 0)
+		_, _ = unlinkIfExists(s.tmpFD, tmpName)
 		return NewError(CodeStorageError, fmt.Sprintf("renameat %s", name), err)
 	}
 	if err := unix.Fsync(s.outFD); err != nil {
@@ -855,39 +1074,9 @@ func (s *DirStore) WriteAtomicJSON(name string, v any) error {
 	return nil
 }
 
-func (s *DirStore) readOwnedJSON(name string, dst any) error {
-	fd, err := unix.Openat(s.outFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return os.ErrNotExist
-		}
-		if errors.Is(err, unix.ELOOP) {
-			return NewError(CodeUnsafePath, fmt.Sprintf("%s must not be a symlink", name), err)
-		}
-		return NewError(CodeStorageError, fmt.Sprintf("open %s", name), err)
-	}
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return NewError(CodeStorageError, fmt.Sprintf("fstat %s", name), err)
-	}
-	if err := checkExactFileCustody(st, name); err != nil {
-		return err
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	if err != nil {
-		return NewError(CodeStorageError, fmt.Sprintf("read %s", name), err)
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return NewError(CodeStorageError, fmt.Sprintf("decode %s", name), err)
-	}
-	return nil
-}
-
 func (s *DirStore) ReadLatest() (*LatestManifest, error) {
 	var m LatestManifest
-	if err := s.readOwnedJSON("latest.json", &m); err != nil {
+	if err := s.readOwnedJSONFromFD(s.outFD, "latest.json", &m); err != nil {
 		return nil, err
 	}
 	return &m, nil
@@ -895,22 +1084,18 @@ func (s *DirStore) ReadLatest() (*LatestManifest, error) {
 
 func (s *DirStore) ReadSeries() (*SeriesManifest, error) {
 	var m SeriesManifest
-	if err := s.readOwnedJSON("series.json", &m); err != nil {
+	if err := s.readOwnedJSONFromFD(s.outFD, "series.json", &m); err != nil {
 		return nil, err
 	}
 	return &m, nil
 }
 
 type PublishResult struct {
-	Latest   LatestManifest
-	Pruned   int64
-	Warning  string
+	Latest  LatestManifest
+	Pruned  int64
+	Warning string
 }
 
-// PlanAndPublishFramePair runs the unified retention planner BEFORE commit,
-// refuses --strict-max-bytes overflow prior to writing, exclusively links both
-// JPEGs into frames/ via Linkat+Unlinkat, fsyncs frames/, publishes latest.json
-// LAST, and executes excess oldest-pair pruning.
 func (s *DirStore) PlanAndPublishFramePair(
 	ret RetentionConfig,
 	seriesID string,
@@ -935,12 +1120,11 @@ func (s *DirStore) PlanAndPublishFramePair(
 		previewName:  previewName,
 		fullBytes:    int64(len(fullJPEG)),
 		previewBytes: int64(len(previewJPEG)),
-		mtimeNano:    ts.UTC().UnixNano(),
 		hasFull:      true,
 		hasPreview:   true,
 	}
 
-	existing, err := s.scanFramePairs()
+	existing, err := s.scanFramePairsStrict()
 	if err != nil {
 		return out, err
 	}
@@ -955,24 +1139,60 @@ func (s *DirStore) PlanAndPublishFramePair(
 	}
 	tmpPreview, err := s.writeTempFile("prev", previewJPEG)
 	if err != nil {
-		_ = unix.Unlinkat(s.tmpFD, tmpFull, 0)
+		_, _ = unlinkIfExists(s.tmpFD, tmpFull)
+		return out, err
+	}
+
+	pruneRefs := make([]prunePairRef, 0, len(plan.toDelete))
+	for _, del := range plan.toDelete {
+		pruneRefs = append(pruneRefs, prunePairRef{FullName: del.fullName, PreviewName: del.previewName})
+	}
+	if err := s.writePublishIntent(publishIntent{
+		SeriesID:    seriesID,
+		Seq:         seq,
+		FullName:    fullName,
+		PreviewName: previewName,
+		TmpFull:     tmpFull,
+		TmpPreview:  tmpPreview,
+		PrunePairs:  pruneRefs,
+	}); err != nil {
+		_, _ = unlinkIfExists(s.tmpFD, tmpFull)
+		_, _ = unlinkIfExists(s.tmpFD, tmpPreview)
 		return out, err
 	}
 
 	// Exclusive publication into frames/ via Linkat (atomically fails EEXIST, never overwrites).
 	if err := unix.Linkat(s.tmpFD, tmpFull, s.framesFD, fullName, 0); err != nil {
-		_ = unix.Unlinkat(s.tmpFD, tmpFull, 0)
-		_ = unix.Unlinkat(s.tmpFD, tmpPreview, 0)
+		_, _ = unlinkIfExists(s.tmpFD, tmpFull)
+		_, _ = unlinkIfExists(s.tmpFD, tmpPreview)
+		_, _ = unlinkIfExists(s.tmpFD, publishIntentName)
 		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", fullName), err)
 	}
 	if err := unix.Linkat(s.tmpFD, tmpPreview, s.framesFD, previewName, 0); err != nil {
-		_ = unix.Unlinkat(s.framesFD, fullName, 0)
-		_ = unix.Unlinkat(s.tmpFD, tmpFull, 0)
-		_ = unix.Unlinkat(s.tmpFD, tmpPreview, 0)
+		_, uErr := unlinkIfExists(s.framesFD, fullName)
+		_, _ = unlinkIfExists(s.tmpFD, tmpFull)
+		_, _ = unlinkIfExists(s.tmpFD, tmpPreview)
+		if uErr == nil {
+			_, _ = unlinkIfExists(s.tmpFD, publishIntentName)
+		}
 		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", previewName), err)
 	}
-	_ = unix.Unlinkat(s.tmpFD, tmpFull, 0)
-	_ = unix.Unlinkat(s.tmpFD, tmpPreview, 0)
+	if _, err := unlinkIfExists(s.tmpFD, tmpFull); err != nil {
+		return out, err
+	}
+	if _, err := unlinkIfExists(s.tmpFD, tmpPreview); err != nil {
+		return out, err
+	}
+	// Verify final Nlink==1 custody on both published frame files before committing latest.json.
+	for _, fname := range []string{fullName, previewName} {
+		var st unix.Stat_t
+		if err := unix.Fstatat(s.framesFD, fname, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return out, NewError(CodeStorageError, fmt.Sprintf("fstatat published %s", fname), err)
+		}
+		if err := checkExactFileCustody(st, "frames/"+fname); err != nil {
+			return out, err
+		}
+	}
 	if err := unix.Fsync(s.framesFD); err != nil {
 		return out, NewError(CodeStorageError, "fsync frames dir", err)
 	}
@@ -995,15 +1215,33 @@ func (s *DirStore) PlanAndPublishFramePair(
 		return out, err
 	}
 
-	// Prune oldest excess pairs after latest.json commits.
+	// Prune oldest excess pairs after latest.json commits, accounting only for completed deletions.
 	var pruned int64
 	if len(plan.toDelete) > 0 {
 		for _, del := range plan.toDelete {
-			_ = unix.Unlinkat(s.framesFD, del.fullName, 0)
-			_ = unix.Unlinkat(s.framesFD, del.previewName, 0)
-			pruned++
+			r1, uErr := unlinkIfExists(s.framesFD, del.fullName)
+			if uErr != nil {
+				return out, uErr
+			}
+			r2, uErr := unlinkIfExists(s.framesFD, del.previewName)
+			if uErr != nil {
+				return out, uErr
+			}
+			if r1 || r2 {
+				pruned++
+			}
 		}
-		_ = unix.Fsync(s.framesFD)
+		if err := unix.Fsync(s.framesFD); err != nil {
+			return out, NewError(CodeStorageError, "fsync frames dir after prune", err)
+		}
+	}
+
+	// Clear publish-intent.json ONLY after latest.json AND pruning are durable.
+	if _, err := unlinkIfExists(s.tmpFD, publishIntentName); err != nil {
+		return out, err
+	}
+	if err := unix.Fsync(s.tmpFD); err != nil {
+		return out, NewError(CodeStorageError, "fsync .tmp after publish-intent cleanup", err)
 	}
 
 	out.Latest = meta

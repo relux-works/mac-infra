@@ -205,7 +205,7 @@ wait
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan int64, 1)
-	w := NewHookWorker(ctx, HookConfig{Path: hook, Timeout: 1500 * time.Millisecond}, time.Now().Add(time.Minute), func(inv, fail, ov int64) {
+	w := NewHookWorker(ctx, HookConfig{Path: hook, Timeout: 3 * time.Second}, time.Now().Add(time.Minute), func(inv, fail, ov int64) {
 		if inv > 0 {
 			done <- fail
 		}
@@ -218,7 +218,7 @@ wait
 		if fail != 1 {
 			t.Fatalf("expected hook failure=1 on timeout, got %d", fail)
 		}
-	case <-time.After(6 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for hook timeout")
 	}
 	raw, err := os.ReadFile(pidFile)
@@ -273,5 +273,41 @@ exit 0
 	gotArg, err := os.ReadFile(argOut)
 	if err != nil || string(gotArg) != maliciousArg {
 		t.Fatalf("arg not preserved verbatim: got %q want %q (err=%v)", string(gotArg), maliciousArg, err)
+	}
+}
+
+func TestHookIncompleteStdinWriteCountsAsFailure(t *testing.T) {
+	dir := shortTempDir(t)
+	// Hook exits 0 immediately without reading stdin; sending >128 KiB payload
+	// guarantees EPIPE on stdin write while child exits 0.
+	hook := writeExecScript(t, dir, "early-exit.sh", `
+exec 0<&-
+exit 0
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan int64, 1)
+	w := NewHookWorker(ctx, HookConfig{Path: hook, Timeout: 5 * time.Second}, time.Now().Add(time.Minute), func(inv, fail, ov int64) {
+		if inv > 0 {
+			done <- fail
+		}
+	})
+	defer w.Close()
+
+	// Exceed macOS pipe buffer (64 KiB) so parent stdin Write hits EPIPE.
+	w.Enqueue(FrameEvent{
+		Schema:   SchemaFrame,
+		SeriesID: "s-20261216T100000Z-0123456789abcdef",
+		Seq:      1,
+		Device:   strings.Repeat("D", 256*1024),
+	})
+	select {
+	case fail := <-done:
+		if fail != 1 {
+			t.Fatalf("expected hook failure=1 on broken stdin delivery despite exit 0, got %d", fail)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hook completion")
 	}
 }

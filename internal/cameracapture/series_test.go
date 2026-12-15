@@ -4,10 +4,14 @@ package cameracapture
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"image/color"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -34,7 +38,19 @@ func makeTestSeriesConfig(t *testing.T, dir, outSub, fakeFFmpeg string) SeriesCo
 	}
 }
 
-func TestSeriesStartVerifiesFirstDetachedCaptureAndSnapSerializes(t *testing.T) {
+func waitFileExists(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for marker file %s", path)
+}
+
+func TestSeriesStartVerifiesFirstDetachedCapture(t *testing.T) {
 	dir := shortTempDir(t)
 	j1 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 120, G: 100, B: 80, A: 255}), 85)
 	j2 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 122, G: 100, B: 80, A: 255}), 85)
@@ -49,52 +65,253 @@ func TestSeriesStartVerifiesFirstDetachedCaptureAndSnapSerializes(t *testing.T) 
 		_, _ = StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second})
 	}()
 
-	if !reply.OK || reply.State != StateRunning || reply.Latest == nil || reply.Latest.Seq != 1 {
+	if !reply.OK || reply.State != StateRunning || reply.Latest == nil || reply.Latest.Seq != 1 || reply.Series == nil || reply.Series.SeriesID != reply.SeriesID {
 		t.Fatalf("unexpected readiness reply: %+v", reply)
 	}
-	// First detached frame MUST already exist on disk before StartSeries returned.
 	for _, p := range []string{reply.Latest.FullPath, reply.Latest.PreviewPath, filepath.Join(reply.OutDir, "latest.json"), filepath.Join(reply.OutDir, "series.json"), filepath.Join(reply.OutDir, "control.sock")} {
 		if _, err := os.Lstat(p); err != nil {
 			t.Fatalf("expected %s present after StartSeries: %v", p, err)
 		}
 	}
+	st, err := StatusSeries("", cfg.Capture.OutDir)
+	if err != nil || !st.Running || st.CaptureBusy || st.UncertainCleanup || st.Series == nil || st.Series.SeriesID != reply.SeriesID {
+		t.Fatalf("StatusSeries: %+v err=%v", st, err)
+	}
+}
 
-	// TestSnapSerializesWithSeriesLock: concurrent snap MUST fail closed with series_already_running (exit 2).
+func TestSnapSerializesWithSeriesLock(t *testing.T) {
+	dir := shortTempDir(t)
+	j1 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 120, G: 100, B: 80, A: 255}), 85)
+	j2 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 122, G: 100, B: 80, A: 255}), 85)
+	fake, _ := writeFakeCaptureFFmpeg(t, dir, j1, j2, "Bench Cam 4K", "")
+	cfg := makeTestSeriesConfig(t, dir, "snap-ser", fake)
+
+	// 1. Concurrent snap during active series fails closed with series_already_running (exit 2).
+	reply, err := StartSeries(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("StartSeries: %v", err)
+	}
 	if _, err := Snap(context.Background(), cfg.Capture); ErrorCodeOf(err) != CodeSeriesAlreadyRunning || ExitCodeOf(err) != 2 {
 		t.Fatalf("snap during active series got %v, want series_already_running/2", err)
 	}
-
-	// Status reports running=true, uncertain_cleanup=false.
-	st, err := StatusSeries("", cfg.Capture.OutDir)
-	if err != nil || !st.Running || st.UncertainCleanup || st.Series == nil || st.Series.SeriesID != reply.SeriesID {
-		t.Fatalf("StatusSeries: %+v err=%v", st, err)
+	if _, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second}); err != nil {
+		t.Fatalf("StopSeries: %v", err)
 	}
 
-	// Graceful stop publishes terminal state BEFORE lock release and unlinks control.sock.
-	stopRep, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, Timeout: 5 * time.Second})
-	if err != nil || stopRep.State != StateStopped || stopRep.AlreadyStopped {
-		t.Fatalf("StopSeries: %+v err=%v", stopRep, err)
-	}
-	if _, err := os.Lstat(filepath.Join(reply.OutDir, "control.sock")); !os.IsNotExist(err) {
-		t.Fatalf("control.sock survived graceful stop")
-	}
-
-	// Idempotent stop on terminal state returns exit 0 with already_stopped=true.
-	stopRep2, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second})
-	if err != nil || !stopRep2.AlreadyStopped || stopRep2.State != StateStopped {
-		t.Fatalf("idempotent StopSeries: %+v err=%v", stopRep2, err)
-	}
-
-	// Snap now succeeds cleanly once series released series.lock.
+	// 2. Snap succeeds once series releases series.lock.
 	snapLatest, err := Snap(context.Background(), cfg.Capture)
 	if err != nil || snapLatest.Seq != 1 {
 		t.Fatalf("post-stop Snap failed: %+v err=%v", snapLatest, err)
 	}
+
+	// 3. When series.lock is held by a non-series writer (snap), StatusSeries MUST report
+	// capture_busy=true and running=false (not conflate snap contention with an active series).
+	holder, err := OpenRootAndLock(cfg.Capture.OutDir, true)
+	if err != nil {
+		t.Fatalf("OpenRootAndLock: %v", err)
+	}
+	defer holder.Close()
+	st, err := StatusSeries("", cfg.Capture.OutDir)
+	if err != nil {
+		t.Fatalf("StatusSeries during lock hold: %v", err)
+	}
+	if st.Running || !st.CaptureBusy || st.UncertainCleanup {
+		t.Fatalf("expected running=false capture_busy=true uncertain=false during snap lock, got %+v", st)
+	}
+}
+
+func TestSeriesStopGracefulTerminalBeforeLockRelease(t *testing.T) {
+	dir := shortTempDir(t)
+	j1 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 120, G: 100, B: 80, A: 255}), 85)
+	fake, _ := writeFakeCaptureFFmpeg(t, dir, j1, j1, "Bench Cam 4K", "")
+	cfg := makeTestSeriesConfig(t, dir, "term-before-unlock", fake)
+
+	reply, err := StartSeries(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("StartSeries: %v", err)
+	}
+
+	// Open a blocking LOCK_EX waiter on series.lock; the instant the supervisor releases
+	// series.lock, series.json MUST ALREADY be committed in terminal state "stopped".
+	lockPath := filepath.Join(reply.OutDir, "series.lock")
+	waitFD, err := unix.Open(lockPath, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open series.lock: %v", err)
+	}
+	defer unix.Close(waitFD)
+
+	observedCh := make(chan SeriesState, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		if err := unix.Flock(waitFD, unix.LOCK_EX); err != nil {
+			errCh <- err
+			return
+		}
+		raw, rErr := os.ReadFile(filepath.Join(reply.OutDir, "series.json"))
+		_ = unix.Flock(waitFD, unix.LOCK_UN)
+		if rErr != nil {
+			errCh <- rErr
+			return
+		}
+		var man SeriesManifest
+		if uErr := json.Unmarshal(raw, &man); uErr != nil {
+			errCh <- uErr
+			return
+		}
+		observedCh <- man.State
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	stopRep, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second})
+	if err != nil || stopRep.State != StateStopped || stopRep.AlreadyStopped {
+		t.Fatalf("StopSeries: %+v err=%v", stopRep, err)
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("lock waiter err: %v", err)
+	case stateAtUnlock := <-observedCh:
+		if stateAtUnlock != StateStopped {
+			t.Fatalf("series.json at instant of lock release was %q, want terminal %q", stateAtUnlock, StateStopped)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for lock waiter")
+	}
+	if _, err := os.Lstat(filepath.Join(reply.OutDir, "control.sock")); !os.IsNotExist(err) {
+		t.Fatalf("control.sock survived graceful stop")
+	}
+}
+
+func TestSeriesStopIdempotentOnTerminal(t *testing.T) {
+	dir := shortTempDir(t)
+	j1 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 120, G: 100, B: 80, A: 255}), 85)
+	fake, _ := writeFakeCaptureFFmpeg(t, dir, j1, j1, "Bench Cam 4K", "")
+	cfg := makeTestSeriesConfig(t, dir, "idemp-stop", fake)
+
+	reply, err := StartSeries(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("StartSeries: %v", err)
+	}
+	if _, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second}); err != nil {
+		t.Fatalf("first StopSeries: %v", err)
+	}
+	rep2, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second})
+	if err != nil || !rep2.AlreadyStopped || rep2.State != StateStopped || rep2.SeriesID != reply.SeriesID {
+		t.Fatalf("idempotent StopSeries: %+v err=%v", rep2, err)
+	}
+}
+
+func TestSeriesStartAndStopByName(t *testing.T) {
+	home := shortTempDir(t)
+	t.Setenv("HOME", home)
+	dir := shortTempDir(t)
+	j1 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 110, G: 110, B: 110, A: 255}), 85)
+	fake, _ := writeFakeCaptureFFmpeg(t, dir, j1, j1, "Bench Cam 4K", "")
+
+	cfg := makeTestSeriesConfig(t, dir, "unused", fake)
+	cfg.Capture.OutDir = ""
+	cfg.Capture.Name = "bench-cam"
+
+	reply, err := StartSeries(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("StartSeries(--name bench-cam): %v", err)
+	}
+	defer func() {
+		_, _ = StopSeries(context.Background(), StopConfig{Name: "bench-cam", SeriesID: reply.SeriesID, Timeout: 5 * time.Second})
+	}()
+
+	if !strings.HasSuffix(reply.OutDir, filepath.Join(".local", "state", "mac-camera-capture", "bench-cam")) {
+		t.Fatalf("unexpected canonical named out_dir: %q", reply.OutDir)
+	}
+	st, err := StatusSeries("bench-cam", "")
+	if err != nil || !st.Running || st.Series == nil || st.Series.SeriesID != reply.SeriesID {
+		t.Fatalf("StatusSeries(--name bench-cam): %+v err=%v", st, err)
+	}
+	stopRep, err := StopSeries(context.Background(), StopConfig{Name: "bench-cam", Timeout: 5 * time.Second})
+	if err != nil || stopRep.State != StateStopped || stopRep.SeriesID != reply.SeriesID {
+		t.Fatalf("StopSeries(--name bench-cam): %+v err=%v", stopRep, err)
+	}
+}
+
+func TestSeriesTickRefusesSubstringCameraSwap(t *testing.T) {
+	dir := shortTempDir(t)
+	j1 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 100, G: 100, B: 100, A: 255}), 85)
+	f1 := filepath.Join(dir, "f1.jpg")
+	if err := os.WriteFile(f1, j1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listCount := filepath.Join(dir, "list-count")
+	// First enumeration (readiness) reports "Bench Cam".
+	// Subsequent enumerations remove "Bench Cam" and present ONLY "Bench Cam 4K".
+	// Supervisor MUST refuse substring replacement and NEVER publish a frame from "Bench Cam 4K"!
+	fake := writeExecScript(t, dir, "swap-inv-ffmpeg", fmt.Sprintf(`
+for a in "$@"; do
+  if [ "$a" = "-list_devices" ]; then
+    c=0
+    if [ -f %q ]; then c=$(/bin/cat %q); fi
+    c=$((c + 1))
+    printf '%%d' "$c" > %q
+    if [ "$c" -eq 1 ]; then
+      cat >&2 <<'INV1'
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Bench Cam
+INV1
+    else
+      cat >&2 <<'INV2'
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Bench Cam 4K
+INV2
+    fi
+    exit 1
+  fi
+done
+echo "[AVFoundation indev @ 0x1] 'Bench Cam' opened" >&2
+echo "Input #0, avfoundation, from 'Bench Cam:none':" >&2
+echo "  Stream #0:0: Video: rawvideo, uyvy422, 160x90, 30 fps" >&2
+want=1
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-frames:v" ]; then want="$a"; fi
+  prev="$a"
+done
+if [ "$want" = "2" ]; then /bin/cat %q %q; else /bin/cat %q; fi
+exit 0
+`, listCount, listCount, listCount, f1, f1, f1))
+
+	cfg := makeTestSeriesConfig(t, dir, "no-swap", fake)
+	cfg.Interval = 1 * time.Second
+	cfg.Duration = 2600 * time.Millisecond
+
+	reply, err := StartSeries(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("StartSeries: %v", err)
+	}
+
+	deadline := time.Now().Add(7 * time.Second)
+	var st StatusReport
+	for time.Now().Before(deadline) {
+		st, err = StatusSeries("", cfg.Capture.OutDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Running && st.Series != nil && st.Series.State.IsTerminal() {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if st.Series == nil || st.Latest == nil {
+		t.Fatalf("missing series/latest after completion: %+v", st)
+	}
+	if st.Latest.Device != "Bench Cam" || st.Latest.Seq != 1 || st.Series.FramesEmitted != 1 {
+		t.Fatalf("substring camera swap leaked into published frames: latest=%+v series=%+v", st.Latest, st.Series)
+	}
+	if st.Series.CaptureErrors < 1 || st.Series.LastErrorCode != CodeDeviceNotFound {
+		t.Fatalf("expected device_not_found capture error recorded on subsequent tick, got %+v", st.Series)
+	}
+	_ = reply
 }
 
 func TestSeriesStartAbandonmentTimeoutKillsSupervisor(t *testing.T) {
 	dir := shortTempDir(t)
-	// Fake ffmpeg enumerates cleanly, then hangs on capture.
 	fake := writeExecScript(t, dir, "hang-ffmpeg", `
 for a in "$@"; do
   if [ "$a" = "-list_devices" ]; then
@@ -115,13 +332,161 @@ done
 	if ErrorCodeOf(err) != CodeSupervisorStartFailed || ExitCodeOf(err) != 1 {
 		t.Fatalf("expected supervisor_start_failed/1, got %v", err)
 	}
-	// Supervisor MUST have been terminated & reaped so series.lock is free.
 	st, err := StatusSeries("", cfg.Capture.OutDir)
 	if err != nil {
 		t.Fatalf("StatusSeries: %v", err)
 	}
-	if st.Running {
-		t.Fatal("abandoned supervisor is still holding series.lock")
+	if st.Running || st.CaptureBusy {
+		t.Fatalf("abandoned supervisor is still holding series.lock: %+v", st)
+	}
+}
+
+func TestSeriesStartMalformedIncompleteAndRefusalReadiness(t *testing.T) {
+	dir := shortTempDir(t)
+	dummyFF := writeExecScript(t, dir, "dummy-ff", "exit 0")
+
+	cases := []struct {
+		name     string
+		script   string
+		wantCode Code
+	}{
+		{
+			name: "unterminated_eof_surviving",
+			script: `
+echo $$ > "$PIDFILE"
+/bin/cat <&4 >/dev/null
+printf '{"ok":true,"series_id":"s-1"}' >&3
+exec 3>&-
+/bin/sleep 30
+`,
+			wantCode: CodeSupervisorStartFailed,
+		},
+		{
+			name: "incomplete_ok_envelope_surviving",
+			script: `
+echo $$ > "$PIDFILE"
+/bin/cat <&4 >/dev/null
+printf '{"ok":true}\n' >&3
+exec 3>&-
+/bin/sleep 30
+`,
+			wantCode: CodeSupervisorStartFailed,
+		},
+		{
+			name: "structured_refusal_surviving",
+			script: `
+echo $$ > "$PIDFILE"
+/bin/cat <&4 >/dev/null
+printf '{"ok":false,"code":"device_not_found","error":"missing camera"}\n' >&3
+exec 3>&-
+/bin/sleep 30
+`,
+			wantCode: CodeDeviceNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pidFile := filepath.Join(dir, tc.name+".pid")
+			t.Setenv("PIDFILE", pidFile)
+			fakeSup := writeExecScript(t, dir, "sup-"+tc.name, tc.script)
+			cfg := makeTestSeriesConfig(t, dir, "out-"+tc.name, dummyFF)
+			cfg.StartTimeout = 10 * time.Second
+
+			_, err := StartSeries(context.Background(), cfg, fakeSup)
+			if ErrorCodeOf(err) != tc.wantCode {
+				t.Fatalf("%s got err=%v (code=%s), want %s", tc.name, err, ErrorCodeOf(err), tc.wantCode)
+			}
+			// Surviving fake supervisor MUST have been terminated & reaped by StartSeries!
+			raw, rErr := os.ReadFile(pidFile)
+			if rErr != nil {
+				t.Fatalf("fake supervisor pid missing: %v", rErr)
+			}
+			spid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if spid <= 0 {
+				t.Fatalf("bad pid %q", string(raw))
+			}
+			waitPIDDead(t, spid, 3*time.Second)
+		})
+	}
+}
+
+func TestSeriesSupervisorAbandonmentOnClosedReadyPipe(t *testing.T) {
+	dir := shortTempDir(t)
+	j1 := encodeJPEG(t, makeSolidImage(64, 48, color.RGBA{R: 120, G: 120, B: 120, A: 255}), 85)
+	f1 := filepath.Join(dir, "f1.jpg")
+	_ = os.WriteFile(f1, j1, 0o600)
+	startedMarker := filepath.Join(dir, "cap-started")
+	releaseMarker := filepath.Join(dir, "cap-release")
+
+	fake := writeExecScript(t, dir, "gated-ffmpeg", fmt.Sprintf(`
+for a in "$@"; do
+  if [ "$a" = "-list_devices" ]; then
+    cat >&2 <<'INV'
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Bench Cam 4K
+INV
+    exit 1
+  fi
+done
+: > %q
+while [ ! -f %q ]; do /bin/sleep 0.02; done
+echo "[AVFoundation indev @ 0x1] 'Bench Cam 4K' opened" >&2
+echo "Input #0, avfoundation, from 'Bench Cam 4K:none':" >&2
+echo "  Stream #0:0: Video: rawvideo, uyvy422, 64x48, 30 fps" >&2
+/bin/cat %q %q
+exit 0
+`, startedMarker, releaseMarker, f1, f1))
+
+	cfg := makeTestSeriesConfig(t, dir, "abandon-pipe", fake)
+	if err := ValidateSeriesConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgR, cfgW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "_supervise", "--readiness-fd", "3", "--config-fd", "4")
+	cmd.ExtraFiles = []*os.File{readyW, cfgR}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = readyW.Close()
+	_ = cfgR.Close()
+	_, _ = cfgW.Write(cfgBytes)
+	_ = cfgW.Close()
+
+	// Wait until supervisor entered readiness capture, THEN close readyR (simulating launcher crash)
+	// before letting capture finish. Supervisor MUST observe broken readiness pipe, finalize, and exit!
+	waitFileExists(t, startedMarker, 10*time.Second)
+	_ = readyR.Close()
+	_ = os.WriteFile(releaseMarker, []byte("go"), 0o600)
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		t.Fatal("supervisor kept running orphaned after readiness pipe closed")
+	}
+	st, err := StatusSeries("", cfg.Capture.OutDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Running || st.Series == nil || st.Series.State != StateStopped {
+		t.Fatalf("expected stopped terminal state after launcher abandonment, got %+v", st)
 	}
 }
 
@@ -135,7 +500,6 @@ func TestMonotonicTicksSkipMissedAndCapByDuration(t *testing.T) {
 	_ = os.WriteFile(f1, j1, 0o600)
 	_ = os.WriteFile(f2, j2, 0o600)
 
-	// Capture 1 is fast; capture 2 sleeps 1.3s (> 1s interval) causing at least 1 missed tick.
 	fake := writeExecScript(t, dir, "slow-tick-ffmpeg", fmt.Sprintf(`
 for a in "$@"; do
   if [ "$a" = "-list_devices" ]; then
@@ -154,6 +518,8 @@ if [ "$c" -eq 2 ]; then
   /bin/sleep 1.3
 fi
 echo "[AVFoundation indev @ 0x1] 'Bench Cam 4K' opened" >&2
+echo "Input #0, avfoundation, from 'Bench Cam 4K:none':" >&2
+echo "  Stream #0:0: Video: rawvideo, uyvy422, 64x48, 30 fps" >&2
 want=1
 prev=""
 for a in "$@"; do
@@ -166,14 +532,13 @@ exit 0
 
 	cfg := makeTestSeriesConfig(t, dir, "cadence", fake)
 	cfg.Interval = 1 * time.Second
-	cfg.Duration = 3500 * time.Millisecond
+	cfg.Duration = 4500 * time.Millisecond
 
 	reply, err := StartSeries(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatalf("StartSeries: %v", err)
 	}
 
-	// Wait for bounded duration to complete naturally.
 	deadline := time.Now().Add(8 * time.Second)
 	var st StatusReport
 	for time.Now().Before(deadline) {
@@ -227,14 +592,7 @@ echo "[AVFoundation indev @ 0x1] 'Bench Cam 4K' opened" >&2
 		startDone <- err
 	}()
 
-	// Wait until supervisor entered readiness capture and bound control.sock.
-	waitDeadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(waitDeadline) {
-		if _, err := os.Stat(startedMarker); err == nil {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitFileExists(t, startedMarker, 10*time.Second)
 
 	stopRep, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, Timeout: 5 * time.Second})
 	if err != nil || stopRep.State != StateStopped {
@@ -247,6 +605,10 @@ echo "[AVFoundation indev @ 0x1] 'Bench Cam 4K' opened" >&2
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("StartSeries did not exit after stop during starting")
+	}
+	// Stopping during starting MUST NOT publish frame 1 or latest.json.
+	if _, err := os.Lstat(filepath.Join(stopRep.OutDir, "latest.json")); !os.IsNotExist(err) {
+		t.Fatalf("stop during starting published latest.json unexpectedly")
 	}
 }
 
@@ -264,7 +626,6 @@ func TestSeriesStopRefusesSuccessorMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Start successor series B.
 	r2, err := StartSeries(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +634,6 @@ func TestSeriesStopRefusesSuccessorMismatch(t *testing.T) {
 		_, _ = StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: r2.SeriesID, Timeout: 5 * time.Second})
 	}()
 
-	// Stale stop targeting series A MUST fail closed with series_id_mismatch (exit 2) and NOT stop B.
 	if _, err := StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: r1.SeriesID, Timeout: 5 * time.Second}); ErrorCodeOf(err) != CodeSeriesIDMismatch || ExitCodeOf(err) != 2 {
 		t.Fatalf("stale stop got %v, want series_id_mismatch/2", err)
 	}
@@ -283,37 +643,139 @@ func TestSeriesStopRefusesSuccessorMismatch(t *testing.T) {
 	}
 }
 
-func TestSeriesLockNotInheritedAndUncertainCleanupOnAbruptDeath(t *testing.T) {
+func TestSeriesStopDisappearingSocketInFlightSuccessionAndTimeout(t *testing.T) {
 	dir := shortTempDir(t)
 	j1 := encodeJPEG(t, makeSolidImage(64, 48, color.RGBA{R: 100, G: 100, B: 100, A: 255}), 85)
 	fake, _ := writeFakeCaptureFFmpeg(t, dir, j1, j1, "Bench Cam 4K", "")
-	// Slow hook running during SIGKILL to prove child did NOT inherit series.lock (O_CLOEXEC).
+
+	// 1. Disappearing control.sock while supervisor exits cleanly -> StopSeries polls lock and succeeds.
+	cfg1 := makeTestSeriesConfig(t, dir, "disappear-sock", fake)
+	cfg1.Duration = 2500 * time.Millisecond
+	r1, err := StartSeries(context.Background(), cfg1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(r1.OutDir, "control.sock"))
+	rep1, err := StopSeries(context.Background(), StopConfig{OutDir: cfg1.Capture.OutDir, SeriesID: r1.SeriesID, Timeout: 6 * time.Second})
+	if err != nil || !rep1.State.IsTerminal() {
+		t.Fatalf("disappearing socket stop got rep=%+v err=%v", rep1, err)
+	}
+
+	// 2. Bounded stop timeout MUST NOT return success when lock is held past timeout.
+	out2 := filepath.Join(dir, "timeout-stop")
+	holder, err := OpenRootAndLock(out2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.InitSubdirsAndReconcile(RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2}); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	sidHold := "s-20261216T100000000000Z-00000000000000aa"
+	if err := holder.WriteAtomicJSON("series.json", SeriesManifest{
+		Schema:   SchemaSeries,
+		SeriesID: sidHold,
+		State:    StateRunning,
+		PID:      os.Getpid(),
+	}); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	// Release lock slightly AFTER the 120ms stop timeout to ensure StopSeries does not accept late release.
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		time.Sleep(180 * time.Millisecond)
+		holder.Close()
+	}()
+	defer func() { <-closeDone }()
+	start := time.Now()
+	_, err = StopSeries(context.Background(), StopConfig{OutDir: out2, SeriesID: sidHold, Timeout: 120 * time.Millisecond})
+	elapsed := time.Since(start)
+	if ErrorCodeOf(err) != CodeStopTimeout || ExitCodeOf(err) != 1 {
+		t.Fatalf("expected stop_timeout/1, got %v (elapsed=%s)", err, elapsed)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("stop timeout exceeded bounded wait: %s", elapsed)
+	}
+
+	// 3. In-flight succession: while StopSeries polls for series A (whose socket is absent),
+	// successor B writes series.json -> StopSeries MUST fail closed with series_id_mismatch/2!
+	out3 := filepath.Join(dir, "inflight-succ")
+	h3, err := OpenRootAndLock(out3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h3.InitSubdirsAndReconcile(RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2}); err != nil {
+		h3.Close()
+		t.Fatal(err)
+	}
+	sidA := "s-20261216T100000000000Z-00000000000000a1"
+	sidB := "s-20261216T100001000000Z-00000000000000b2"
+	if err := h3.WriteAtomicJSON("series.json", SeriesManifest{Schema: SchemaSeries, SeriesID: sidA, State: StateRunning}); err != nil {
+		h3.Close()
+		t.Fatal(err)
+	}
+	succWritten := make(chan struct{})
+	go func() {
+		defer close(succWritten)
+		time.Sleep(60 * time.Millisecond)
+		_ = h3.WriteAtomicJSON("series.json", SeriesManifest{Schema: SchemaSeries, SeriesID: sidB, State: StateRunning})
+	}()
+	defer func() {
+		<-succWritten
+		h3.Close()
+	}()
+	if _, err := StopSeries(context.Background(), StopConfig{OutDir: out3, SeriesID: sidA, Timeout: 2 * time.Second}); ErrorCodeOf(err) != CodeSeriesIDMismatch || ExitCodeOf(err) != 2 {
+		t.Fatalf("in-flight succession got %v, want series_id_mismatch/2", err)
+	}
+}
+
+func startSeriesWithHoldingHookAndKill(t *testing.T, sub string) (SeriesConfig, ReadinessReply, int) {
+	t.Helper()
+	dir := shortTempDir(t)
+	j1 := encodeJPEG(t, makeSolidImage(64, 48, color.RGBA{R: 100, G: 100, B: 100, A: 255}), 85)
+	fake, _ := writeFakeCaptureFFmpeg(t, dir, j1, j1, "Bench Cam 4K", "")
 	hookStarted := filepath.Join(dir, "hook-started")
 	hookPIDFile := filepath.Join(dir, "hook.pid")
 	hook := writeExecScript(t, dir, "hold-hook.sh", fmt.Sprintf(`
 echo $$ > %q
 : > %q
-/bin/sleep 10
+/bin/sleep 15
 `, hookPIDFile, hookStarted))
 
-	cfg := makeTestSeriesConfig(t, dir, "crash", fake)
-	cfg.Hook = HookConfig{Path: hook, Timeout: 10 * time.Second}
+	cfg := makeTestSeriesConfig(t, dir, sub, fake)
+	cfg.Interval = 5 * time.Second
+	cfg.Hook = HookConfig{Path: hook, Timeout: 15 * time.Second}
 	reply, err := StartSeries(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Wait until hook child is actively running.
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(hookStarted); err == nil {
-			break
+	reaped := false
+	t.Cleanup(func() {
+		if !reaped {
+			_ = syscall.Kill(-reply.PID, syscall.SIGKILL)
+			_ = syscall.Kill(reply.PID, syscall.SIGKILL)
+			var ws unix.WaitStatus
+			_, _ = unix.Wait4(reply.PID, &ws, 0, nil)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	})
+	// Assert hook-start marker WAS deterministically reached before SIGKILL!
+	waitFileExists(t, hookStarted, 10*time.Second)
 
-	// Kill supervisor abruptly with SIGKILL (simulating abnormal supervisor crash),
-	// then reap our detached child so the kernel finishes closing its FDs.
+	rawPID, err := os.ReadFile(hookPIDFile)
+	if err != nil {
+		t.Fatalf("read hook pid: %v", err)
+	}
+	hpid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || hpid <= 0 {
+		t.Fatalf("invalid hook pid %q", string(rawPID))
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-hpid, syscall.SIGKILL)
+		_ = syscall.Kill(hpid, syscall.SIGKILL)
+	})
+
 	if err := syscall.Kill(reply.PID, syscall.SIGKILL); err != nil {
 		t.Fatalf("kill supervisor: %v", err)
 	}
@@ -323,37 +785,81 @@ echo $$ > %q
 			break
 		}
 	}
+	reaped = true
+	return cfg, reply, hpid
+}
 
-	// Clean up orphaned hook child at test end (it survived supervisor SIGKILL, which
-	// is precisely why series stop must report uncertain_cleanup!).
-	t.Cleanup(func() {
-		if raw, err := os.ReadFile(hookPIDFile); err == nil {
-			var hpid int
-			_, _ = fmt.Sscanf(string(raw), "%d", &hpid)
-			if hpid > 0 {
-				_ = syscall.Kill(-hpid, syscall.SIGKILL)
-				_ = syscall.Kill(hpid, syscall.SIGKILL)
-			}
-		}
-	})
+func TestSeriesLockNotInheritedByChildren(t *testing.T) {
+	cfg, _, hpid := startSeriesWithHoldingHookAndKill(t, "no-inherit")
+	// Verify the orphaned hook child is STILL alive right now.
+	if err := syscall.Kill(hpid, 0); err != nil {
+		t.Fatalf("expected hook child %d still alive after supervisor SIGKILL: %v", hpid, err)
+	}
+	// Because series.lock was opened O_CLOEXEC, the surviving hook child does NOT hold it!
+	store, err := OpenRootReadOnly(cfg.Capture.OutDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	held, err := store.ProbeLock()
+	if err != nil || held {
+		t.Fatalf("series.lock was inherited by child process: held=%t err=%v", held, err)
+	}
+}
 
-	// Because series.lock had O_CLOEXEC, the surviving hook child does NOT hold series.lock.
+func TestSeriesStopReportsUncertainCleanupOnAbruptDeath(t *testing.T) {
+	cfg, reply, _ := startSeriesWithHoldingHookAndKill(t, "uncertain")
+
 	st, err := StatusSeries("", cfg.Capture.OutDir)
 	if err != nil {
 		t.Fatalf("StatusSeries: %v", err)
 	}
 	if st.Running || !st.UncertainCleanup {
-		t.Fatalf("expected running=false uncertain_cleanup=true (lock not inherited by hook), got %+v", st)
+		t.Fatalf("expected running=false uncertain_cleanup=true, got %+v", st)
 	}
-
-	// series stop MUST report uncertain_cleanup (exit 1) and NOT overwrite series.json!
 	_, err = StopSeries(context.Background(), StopConfig{OutDir: cfg.Capture.OutDir, SeriesID: reply.SeriesID, Timeout: 3 * time.Second})
 	if ErrorCodeOf(err) != CodeUncertainCleanup || ExitCodeOf(err) != 1 {
 		t.Fatalf("abrupt death stop got %v, want uncertain_cleanup/1", err)
 	}
-	stAfter, _ := StatusSeries("", cfg.Capture.OutDir)
-	if stAfter.Series == nil || stAfter.Series.State != StateRunning {
-		t.Fatalf("series stop must NOT fabricate terminal state after crash, got %+v", stAfter.Series)
+	stAfter, err := StatusSeries("", cfg.Capture.OutDir)
+	if err != nil || stAfter.Series == nil || stAfter.Series.State != StateRunning {
+		t.Fatalf("series stop must NOT fabricate terminal state after crash, got %+v err=%v", stAfter, err)
+	}
+}
+
+func TestSeriesGoldenWireJSONFields(t *testing.T) {
+	// Starting/fresh SeriesManifest MUST always serialize required zero-valued fields.
+	m := SeriesManifest{
+		Schema:   SchemaSeries,
+		SeriesID: "s-20261216T100000000000Z-0123456789abcdef",
+		State:    StateStarting,
+	}
+	rawM, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mMap map[string]any
+	if err := json.Unmarshal(rawM, &mMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"last_seq", "last_retention_warning", "last_error_code", "last_error"} {
+		if _, ok := mMap[key]; !ok {
+			t.Fatalf("SeriesManifest JSON omitted required zero-valued field %q: %s", key, string(rawM))
+		}
+	}
+
+	// ControlResponse during starting MUST always serialize last_seq=0.
+	c := ControlResponse{OK: true, SeriesID: m.SeriesID, State: StateStarting, PID: 123, LastSeq: 0}
+	rawC, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cMap map[string]any
+	if err := json.Unmarshal(rawC, &cMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cMap["last_seq"]; !ok {
+		t.Fatalf("ControlResponse JSON omitted required last_seq at zero: %s", string(rawC))
 	}
 }
 

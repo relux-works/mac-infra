@@ -470,3 +470,65 @@ func TestSetupNoGlobalSkillAssertion(t *testing.T) {
 		requireNoGlobalSkill(t, home)
 	}
 }
+
+// Claim: scoped --only mac-camera-capture builds/links only mac-camera-capture,
+// preserves unselected binaries/links byte-for-byte, writes zero global skills,
+// and signs the installed binary with identifier works.relux.mac-camera-capture.
+func TestSetupScopedInstallCameraCapture(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("setup requires macOS codesign")
+	}
+	cache := t.TempDir()
+	f := newSetupFixture(t, cache)
+	if modCacheOut, err := exec.Command("go", "env", "GOMODCACHE").Output(); err == nil {
+		if modCache := strings.TrimSpace(string(modCacheOut)); modCache != "" {
+			f.env = append(f.env, "GOMODCACHE="+modCache)
+		}
+	}
+	buildDir := filepath.Join(f.root, "bin")
+	if err := os.Mkdir(buildDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"mac-infra-core", "mac-keyvault", "mac-chrome-session", "unrelated"} {
+		writeProvenanceFile(t, filepath.Join(buildDir, name), "old "+name+"\x00bytes")
+		if err := os.Symlink(filepath.Join(buildDir, name), filepath.Join(f.bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeBuild, beforeLinks := setupTree(t, buildDir), setupTree(t, f.bin)
+	out, code := f.run(t, "--only", "mac-camera-capture", "--allow-unprovable")
+	if code != 0 {
+		t.Fatalf("scoped mac-camera-capture setup: exit %d\n%s", code, out)
+	}
+	afterBuild, afterLinks := setupTree(t, buildDir), setupTree(t, f.bin)
+	if len(afterBuild) != len(beforeBuild)+1 || len(afterLinks) != len(beforeLinks)+1 {
+		t.Fatalf("unexpected published outputs or links: %v / %v", mapKeys(afterBuild), mapKeys(afterLinks))
+	}
+	binary := filepath.Join(buildDir, "mac-camera-capture")
+	if info, err := os.Stat(binary); err != nil || info.Mode().Perm()&0111 == 0 {
+		t.Fatalf("mac-camera-capture binary not executable: %v", err)
+	}
+	link, err := os.Readlink(filepath.Join(f.bin, "mac-camera-capture"))
+	if err != nil || link != binary {
+		t.Fatalf("mac-camera-capture link: %q (%v)", link, err)
+	}
+	delete(afterBuild, "mac-camera-capture")
+	delete(afterLinks, "mac-camera-capture")
+	if !reflect.DeepEqual(beforeBuild, afterBuild) || !reflect.DeepEqual(beforeLinks, afterLinks) {
+		t.Fatal("unselected bytes, permissions or link targets changed")
+	}
+	requireNoGlobalSkill(t, f.home)
+
+	verifyCmd := exec.Command("/usr/bin/codesign", "--verify", "--strict", binary)
+	if verifyOut, err := verifyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("codesign --verify --strict failed: %v\n%s", err, verifyOut)
+	}
+	infoCmd := exec.Command("/usr/bin/codesign", "-dvvv", binary)
+	infoOut, err := infoCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("codesign -dvvv failed: %v\n%s", err, infoOut)
+	}
+	if !strings.Contains(string(infoOut), "Identifier=works.relux.mac-camera-capture") {
+		t.Fatalf("missing expected codesign identifier works.relux.mac-camera-capture:\n%s", string(infoOut))
+	}
+}

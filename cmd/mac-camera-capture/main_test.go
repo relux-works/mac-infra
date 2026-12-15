@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"go/parser"
 	"go/token"
 	"os"
@@ -11,7 +12,11 @@ import (
 	"testing"
 )
 
-func TestDevicesJSONCommandAndBasicCLIConventions(t *testing.T) {
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken stdout") }
+
+func TestDevicesJSONCommand(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := run([]string{"version"}, &out, &errBuf); code != 0 || !strings.HasPrefix(out.String(), "mac-camera-capture ") {
 		t.Fatalf("version: code=%d out=%q err=%q", code, out.String(), errBuf.String())
@@ -80,6 +85,56 @@ exit 1
 	errBuf.Reset()
 	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--duration", "0s", "--out-dir", filepath.Join(dir, "s-out")}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), "invalid_args") {
 		t.Fatalf("unbounded duration refusal: code=%d err=%q", code, errBuf.String())
+	}
+}
+
+func TestCLIFlagErrorsJSONNonPositiveTimeoutsAndWriteFailure(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mcc-cli2-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	fake := filepath.Join(dir, "fake-ffmpeg")
+	script := `#!/bin/sh
+cat >&2 <<'EOF'
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Bench Cam
+EOF
+exit 1
+`
+	if err := os.WriteFile(fake, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown flag following --json MUST emit JSON invalid_args envelope and exit 2.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"devices", "--json", "--no-such-flag"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("unknown flag after --json exit=%d, want 2", code)
+	}
+	var errPayload struct {
+		OK   bool   `json:"ok"`
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(errBuf.Bytes(), &errPayload); err != nil || errPayload.OK || errPayload.Code != "invalid_args" {
+		t.Fatalf("expected JSON invalid_args error on stderr, got %q (err=%v)", errBuf.String(), err)
+	}
+
+	// Explicit --timeout 0s on devices and series stop MUST fail closed as invalid_args (exit 2).
+	errBuf.Reset()
+	if code := run([]string{"devices", "--json", "--ffmpeg", fake, "--timeout", "0s"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) {
+		t.Fatalf("devices --timeout 0s: code=%d err=%q", code, errBuf.String())
+	}
+	errBuf.Reset()
+	if code := run([]string{"series", "stop", "--json", "--out-dir", filepath.Join(dir, "s"), "--timeout", "0s"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) {
+		t.Fatalf("series stop --timeout 0s: code=%d err=%q", code, errBuf.String())
+	}
+
+	// Failing stdout writer MUST return non-zero exit 1 instead of silently returning 0.
+	errBuf.Reset()
+	if code := run([]string{"devices", "--json", "--ffmpeg", fake}, failingWriter{}, &errBuf); code != 1 {
+		t.Fatalf("stdout write failure exit=%d, want 1", code)
 	}
 }
 

@@ -307,25 +307,29 @@ func CaptureSingleShot(ctx context.Context, cfg CaptureConfig, inv DeviceInvento
 		}
 		tailPair := readiness && warmup >= 1
 		args, expected := BuildFFmpegCaptureArgs(cfg, inputTarget, warmup, tailPair)
+		diag := &avfCaptureDiagScanner{}
 		res, runErr := RunProcessGroup(ctx, ProcSpec{
 			Path:      cfg.FFmpegPath,
 			Args:      args,
 			Env:       BuildSanitizedEnv(nil),
 			MaxStdout: MaxJPEGStreamBytes,
 			MaxStderr: MaxFFmpegStderr,
+			OnStderr:  diag.feedLine,
 		})
-		stderrStr := string(res.Stderr)
 
 		// Diagnostic precedence: explicit TCC denial first.
-		if DetectTCCDenial(stderrStr) {
+		if diag.tccDenied || DetectTCCDenial(string(res.Stderr)) {
 			return CapturedFrame{}, NewError(CodeCameraPermissionDenied, "macOS TCC denied camera access", nil)
 		}
 		if res.TimedOut || (res.Canceled && ctx.Err() != nil) {
 			return CapturedFrame{}, NewError(CodeCaptureTimeout, "ffmpeg capture timed out or canceled", runErr)
 		}
+		if res.ReadErr != nil {
+			return CapturedFrame{}, NewError(CodeFFmpegFailed, "failed reading ffmpeg output pipes", res.ReadErr)
+		}
 		if runErr != nil {
-			// Check if failure was due to audio/screen/identity/format refusal before generic ffmpeg_failed.
-			if _, vErr := VerifyOpenedDevice(stderrStr, dev, cfg.Size, cfg.PixelFormat); vErr != nil {
+			// Check if failure was due to audio/screen/format refusal before generic ffmpeg_failed.
+			if _, vErr := diag.verify(dev, cfg.Size, cfg.PixelFormat); vErr != nil {
 				if ErrorCodeOf(vErr) != CodeDeviceIdentityMismatch {
 					return CapturedFrame{}, vErr
 				}
@@ -336,7 +340,7 @@ func CaptureSingleShot(ctx context.Context, cfg CaptureConfig, inv DeviceInvento
 			return CapturedFrame{}, NewError(CodeFrameDecodeFailed, "ffmpeg stdout exceeded maximum JPEG stream cap", nil)
 		}
 
-		openedInfo, vErr := VerifyOpenedDevice(stderrStr, dev, cfg.Size, cfg.PixelFormat)
+		openedInfo, vErr := diag.verify(dev, cfg.Size, cfg.PixelFormat)
 		if vErr != nil {
 			return CapturedFrame{}, vErr
 		}
@@ -359,7 +363,7 @@ func CaptureSingleShot(ctx context.Context, cfg CaptureConfig, inv DeviceInvento
 		if !cfg.AllowDark && maxCurr == 0 {
 			lastErr = NewError(CodeExposureUnstable, "captured all-zero black sensor frame", nil)
 			if attempt < maxAttempts {
-				warmup = min(warmup*2, 300)
+				warmup = min(warmup*2, MaxWarmupFrames)
 				continue
 			}
 			return CapturedFrame{}, lastErr
@@ -373,11 +377,19 @@ func CaptureSingleShot(ctx context.Context, cfg CaptureConfig, inv DeviceInvento
 			if pw != w || ph != h {
 				return CapturedFrame{}, NewError(CodeFrameDecodeFailed, fmt.Sprintf("warmup tail dimensions changed (%dx%d -> %dx%d)", pw, ph, w, h), nil)
 			}
-			meanPrev, _ := MeanAndMaxLuma(prevImg)
+			meanPrev, maxPrev := MeanAndMaxLuma(prevImg)
+			if !cfg.AllowDark && maxPrev == 0 {
+				lastErr = NewError(CodeExposureUnstable, "captured all-zero black sensor frame in warmup tail", nil)
+				if attempt < maxAttempts {
+					warmup = min(warmup*2, MaxWarmupFrames)
+					continue
+				}
+				return CapturedFrame{}, lastErr
+			}
 			if !cfg.AllowDark && math.Abs(meanCurr-meanPrev) > ExposureLumaSwingMax {
 				lastErr = NewError(CodeExposureUnstable, fmt.Sprintf("exposure unstable across warmup tail (delta=%.4f > %.2f)", math.Abs(meanCurr-meanPrev), ExposureLumaSwingMax), nil)
 				if attempt < maxAttempts {
-					warmup = min(warmup*2, 300)
+					warmup = min(warmup*2, MaxWarmupFrames)
 					continue
 				}
 				return CapturedFrame{}, lastErr

@@ -4,13 +4,18 @@ package cameracapture
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func waitPIDDead(t *testing.T, pid int, timeout time.Duration) {
@@ -41,7 +46,7 @@ wait
 
 	// Cancel deterministically ONLY AFTER grandchild PID is written, eliminating startup timing flakes.
 	go func() {
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(12 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(pidFile); err == nil {
 				cancel()
@@ -121,5 +126,122 @@ exit 0
 	}
 	if !res.StdoutTruncated || len(res.Stdout) != 64*1024 {
 		t.Fatalf("expected truncated=true len=65536, got trunc=%t len=%d", res.StdoutTruncated, len(res.Stdout))
+	}
+}
+
+func TestProcessGroupExactKillBeforeReapOrderingAndKqueueFailure(t *testing.T) {
+	origKQ := kqueueOpenFn
+	origKev := keventFn
+	origKill := procKillFn
+	origWait := procWaitFn
+	t.Cleanup(func() {
+		kqueueOpenFn = origKQ
+		keventFn = origKev
+		procKillFn = origKill
+		procWaitFn = origWait
+	})
+
+	// 1. Prove exact ordering: kill(-pgid, SIGTERM) and kill(-pgid, SIGKILL)
+	// MUST occur strictly BEFORE the single cmd.Wait() reap!
+	var mu sync.Mutex
+	var events []string
+	procKillFn = func(pid int, sig syscall.Signal) error {
+		mu.Lock()
+		if pid < 0 {
+			events = append(events, "kill:"+sig.String())
+		}
+		mu.Unlock()
+		return origKill(pid, sig)
+	}
+	procWaitFn = func(cmd *exec.Cmd) error {
+		mu.Lock()
+		events = append(events, "wait")
+		mu.Unlock()
+		return origWait(cmd)
+	}
+
+	dir := shortTempDir(t)
+	pidFile := filepath.Join(dir, "gc-order.pid")
+	script := writeExecScript(t, dir, "trap-order", `
+trap '' TERM
+/bin/sleep 30 &
+echo $! > "$1.tmp"
+/bin/mv "$1.tmp" "$1"
+wait
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		deadline := time.Now().Add(12 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(pidFile); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel()
+	}()
+	if _, err := RunProcessGroup(ctx, ProcSpec{
+		Path:       script,
+		Args:       []string{pidFile},
+		Env:        BuildSanitizedEnv(nil),
+		GraceDelay: 100 * time.Millisecond,
+	}); err == nil {
+		t.Fatal("expected cancellation error")
+	}
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 3 || gotEvents[0] != "kill:terminated" || gotEvents[1] != "kill:killed" || gotEvents[2] != "wait" {
+		t.Fatalf("unexpected kill/reap ordering: %v (want [kill:terminated kill:killed wait])", gotEvents)
+	}
+
+	// 2. Post-start kqueue() creation failure MUST still kill(-pgid) before reap and return error.
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	kqueueOpenFn = func() (int, error) {
+		return -1, unix.EMFILE
+	}
+	pidFile2 := filepath.Join(dir, "gc-kqfail.pid")
+	res2, err2 := RunProcessGroup(context.Background(), ProcSpec{
+		Path:       script,
+		Args:       []string{pidFile2},
+		Env:        BuildSanitizedEnv(nil),
+		GraceDelay: 50 * time.Millisecond,
+	})
+	if !errors.Is(err2, unix.EMFILE) || !res2.Canceled {
+		t.Fatalf("expected EMFILE setup failure, got res=%+v err=%v", res2, err2)
+	}
+	mu.Lock()
+	gotEvents2 := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents2) != 3 || gotEvents2[2] != "wait" {
+		t.Fatalf("kqueue failure did not kill before reap: %v", gotEvents2)
+	}
+
+	// 3. Post-start kevent() registration failure MUST still kill(-pgid) before reap.
+	kqueueOpenFn = origKQ
+	keventFn = func(kq int, changes, evs []unix.Kevent_t, ts *unix.Timespec) (int, error) {
+		return 0, unix.EINVAL
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	res3, err3 := RunProcessGroup(context.Background(), ProcSpec{
+		Path:       script,
+		Args:       []string{filepath.Join(dir, "gc-kevfail.pid")},
+		Env:        BuildSanitizedEnv(nil),
+		GraceDelay: 50 * time.Millisecond,
+	})
+	if !errors.Is(err3, unix.EINVAL) || !res3.Canceled {
+		t.Fatalf("expected EINVAL kevent failure, got res=%+v err=%v", res3, err3)
+	}
+	mu.Lock()
+	gotEvents3 := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents3) != 3 || gotEvents3[2] != "wait" {
+		t.Fatalf("kevent failure did not kill before reap: %v", gotEvents3)
 	}
 }

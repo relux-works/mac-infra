@@ -44,6 +44,24 @@ func checkExactSocketCustody(st unix.Stat_t, name string) error {
 	return nil
 }
 
+func unlinkSocketChecked(outFD int, dev int32, ino uint64) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(outFD, controlSockName, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return NewError(CodeStorageError, "fstatat control.sock during cleanup", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK || st.Uid != uint32(os.Getuid()) || st.Dev != dev || st.Ino != ino {
+		return nil
+	}
+	if err := unix.Unlinkat(outFD, controlSockName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return NewError(CodeStorageError, "unlinkat control.sock", err)
+	}
+	return nil
+}
+
 func withPinnedWorkingDir(dirFD int, fn func() error) error {
 	chdirMu.Lock()
 	defer chdirMu.Unlock()
@@ -73,26 +91,26 @@ type ControlServer struct {
 	handler  ControlHandler
 
 	closeOnce sync.Once
+	closeErr  error
 	acceptWG  sync.WaitGroup
 	connWG    sync.WaitGroup
 }
 
 // ListenControl binds 0600 control.sock relative to a working directory pinned
-// via Fchdir(outFD) (never pathname bind/chmod), disables Go's pathname auto-unlink,
-// verifies same-UID LOCAL_PEERCRED on every accepted connection, and unlinks strictly
-// by (Dev, Ino) match via Unlinkat(outFD, "control.sock", 0) on Close.
+// via Fchdir(outFD), disables Go's pathname auto-unlink, verifies exact 0600
+// custody via Fchmodat + Fstatat, verifies same-UID LOCAL_PEERCRED on every
+// accepted connection, and uses one identity-checked cleanup helper on ALL exits.
 func ListenControl(outFD int, canonOutDir string, handler ControlHandler) (*ControlServer, error) {
 	if _, err := ControlSocketPath(canonOutDir); err != nil {
 		return nil, err
 	}
-	// Inspect stale control.sock via owned outFD before removal.
 	var staleSt unix.Stat_t
 	if err := unix.Fstatat(outFD, controlSockName, &staleSt, unix.AT_SYMLINK_NOFOLLOW); err == nil {
 		if err := checkExactSocketCustody(staleSt, controlSockName); err != nil {
 			return nil, err
 		}
-		if err := unix.Unlinkat(outFD, controlSockName, 0); err != nil {
-			return nil, NewError(CodeStorageError, "unlink stale control.sock", err)
+		if err := unlinkSocketChecked(outFD, staleSt.Dev, staleSt.Ino); err != nil {
+			return nil, err
 		}
 	} else if !errors.Is(err, unix.ENOENT) {
 		return nil, NewError(CodeStorageError, "fstatat control.sock", err)
@@ -111,21 +129,30 @@ func ListenControl(outFD int, canonOutDir string, handler ControlHandler) (*Cont
 			return NewError(CodeStorageError, "listener is not unix listener", nil)
 		}
 		unixLn.SetUnlinkOnClose(false)
-		// Descriptor-relative chmod only (no pathname os.Chmod fallback).
+
+		// Capture bound socket inode immediately so all error cleanups are identity-checked.
+		var boundSt unix.Stat_t
+		if err := unix.Fstatat(outFD, controlSockName, &boundSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			_ = unixLn.Close()
+			return NewError(CodeStorageError, "fstatat newly bound control.sock", err)
+		}
 		if err := unix.Fchmodat(outFD, controlSockName, 0o600, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			_ = unixLn.Close()
-			_ = unix.Unlinkat(outFD, controlSockName, 0)
+			_ = unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
 			return NewError(CodeStorageError, "fchmodat control.sock 0600", err)
 		}
 		if err := unix.Fstatat(outFD, controlSockName, &sockSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			_ = unixLn.Close()
-			_ = unix.Unlinkat(outFD, controlSockName, 0)
-			return NewError(CodeStorageError, "fstatat bound control.sock", err)
+			_ = unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
+			return NewError(CodeStorageError, "fstatat chmodded control.sock", err)
 		}
-		if err := checkExactSocketCustody(sockSt, controlSockName); err != nil {
+		if err := checkExactSocketCustody(sockSt, controlSockName); err != nil || sockSt.Dev != boundSt.Dev || sockSt.Ino != boundSt.Ino {
 			_ = unixLn.Close()
-			_ = unix.Unlinkat(outFD, controlSockName, 0)
-			return err
+			_ = unlinkSocketChecked(outFD, boundSt.Dev, boundSt.Ino)
+			if err != nil {
+				return err
+			}
+			return NewError(CodeUnsafePath, "control.sock inode changed during bind", nil)
 		}
 		ul = unixLn
 		return nil
@@ -146,9 +173,9 @@ func ListenControl(outFD int, canonOutDir string, handler ControlHandler) (*Cont
 	return srv, nil
 }
 
-func (s *ControlServer) Close() {
+func (s *ControlServer) Close() error {
 	if s == nil {
-		return
+		return nil
 	}
 	s.closeOnce.Do(func() {
 		if s.listener != nil {
@@ -156,15 +183,9 @@ func (s *ControlServer) Close() {
 		}
 		s.acceptWG.Wait()
 		s.connWG.Wait()
-
-		// Identity-checked descriptor-relative cleanup.
-		var st unix.Stat_t
-		if err := unix.Fstatat(s.outFD, controlSockName, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
-			if st.Mode&unix.S_IFMT == unix.S_IFSOCK && st.Uid == uint32(os.Getuid()) && st.Dev == s.sockDev && st.Ino == s.sockIno {
-				_ = unix.Unlinkat(s.outFD, controlSockName, 0)
-			}
-		}
+		s.closeErr = unlinkSocketChecked(s.outFD, s.sockDev, s.sockIno)
 	})
+	return s.closeErr
 }
 
 func verifySameUIDPeer(conn *net.UnixConn) error {
@@ -242,12 +263,16 @@ func readBoundedLine(r io.Reader, limit int) ([]byte, error) {
 	return line, nil
 }
 
-// DialControl connects to control.sock relative to pinned outFD after verifying
-// exact socket custody (S_IFSOCK, same UID, 0600).
-func DialControl(outFD int, canonOutDir string, req ControlRequest, timeout time.Duration) (ControlResponse, error) {
+// DialControl connects to control.sock relative to pinned outFD using ONE
+// absolute deadline shared across dial and RPC read/write.
+func DialControl(outFD int, canonOutDir string, req ControlRequest, deadline time.Time) (ControlResponse, error) {
 	var resp ControlResponse
 	if _, err := ControlSocketPath(canonOutDir); err != nil {
 		return resp, err
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return resp, NewError(CodeStopTimeout, "control socket deadline expired", nil)
 	}
 	var st unix.Stat_t
 	if err := unix.Fstatat(outFD, controlSockName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -259,10 +284,7 @@ func DialControl(outFD int, canonOutDir string, req ControlRequest, timeout time
 	if err := checkExactSocketCustody(st, controlSockName); err != nil {
 		return resp, err
 	}
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	dialTimeout := timeout
+	dialTimeout := rem
 	if dialTimeout > 2*time.Second {
 		dialTimeout = 2 * time.Second
 	}
@@ -281,7 +303,10 @@ func DialControl(outFD int, canonOutDir string, req ControlRequest, timeout time
 	}
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if time.Until(deadline) <= 0 {
+		return resp, NewError(CodeStopTimeout, "control socket deadline expired after dial", nil)
+	}
+	_ = conn.SetDeadline(deadline)
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return resp, NewError(CodeInvalidArgs, "marshal control request", err)

@@ -197,7 +197,7 @@ func (w *HookWorker) loop() {
 		cancel()
 
 		var failed int64
-		if runErr != nil || res.ExitCode != 0 || res.TimedOut || res.Canceled {
+		if runErr != nil || res.ExitCode != 0 || res.TimedOut || res.Canceled || res.StdinErr != nil || res.ReadErr != nil {
 			failed = 1
 		}
 		if w.onStats != nil {

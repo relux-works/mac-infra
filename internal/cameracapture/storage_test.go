@@ -3,12 +3,16 @@
 package cameracapture
 
 import (
+	"encoding/json"
 	"image/color"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestCanonicalTempParentAndOwnedFDs(t *testing.T) {
@@ -100,9 +104,22 @@ func TestRefuseDangerousRootAndLooseModes(t *testing.T) {
 }
 
 func TestRefuseControlSocketPathTooLong(t *testing.T) {
-	longDir := "/private/tmp/" + strings.Repeat("a", 95)
-	if _, err := ControlSocketPath(longDir); ErrorCodeOf(err) != CodeControlSocketPathTooLong || ExitCodeOf(err) != 2 {
-		t.Fatalf("long socket path got %v, want control_socket_path_too_long/2", err)
+	// Exact boundary: Darwin sun_path is 104 bytes including NUL -> 103 OK, 104 refused.
+	suffixLen := len("/" + controlSockName) // 13 bytes ("/control.sock")
+	prefix := "/private/tmp/"               // 13 bytes
+	okDir := prefix + strings.Repeat("a", MaxDarwinSunPath-1-len(prefix)-suffixLen)
+	if len(filepath.Join(okDir, controlSockName)) != MaxDarwinSunPath-1 {
+		t.Fatalf("boundary math bug: got %d", len(filepath.Join(okDir, controlSockName)))
+	}
+	if _, err := ControlSocketPath(okDir); err != nil {
+		t.Fatalf("103-byte control socket path should pass: %v", err)
+	}
+	tooLongDir := okDir + "b"
+	if len(filepath.Join(tooLongDir, controlSockName)) != MaxDarwinSunPath {
+		t.Fatalf("boundary math bug: got %d", len(filepath.Join(tooLongDir, controlSockName)))
+	}
+	if _, err := ControlSocketPath(tooLongDir); ErrorCodeOf(err) != CodeControlSocketPathTooLong || ExitCodeOf(err) != 2 {
+		t.Fatalf("104-byte socket path got %v, want control_socket_path_too_long/2", err)
 	}
 }
 
@@ -235,8 +252,8 @@ func TestReconcileOrphansAndHalfPairsUnderLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate crash leaving:
-	// (a) .tmp alias hard-linked to frames/ seq=1 (Nlink==2)
-	tmpAlias := filepath.Join(store.OutDir, ".tmp", ".full-crash")
+	// (a) proven .tmp staging alias hard-linked to frames/ seq=1 (Nlink==2)
+	tmpAlias := filepath.Join(store.OutDir, ".tmp", ".full-0123456789abcdef")
 	if err := os.Link(pub.Latest.FullPath, tmpAlias); err != nil {
 		t.Fatal(err)
 	}
@@ -245,33 +262,244 @@ func TestReconcileOrphansAndHalfPairsUnderLock(t *testing.T) {
 	if err := os.WriteFile(halfFull, jpg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// (c) uncommitted complete pair seq=3 (both full & preview linked before latest.json)
-	uncommFull := filepath.Join(store.OutDir, "frames", sid+"-000003-full.jpg")
-	uncommPrev := filepath.Join(store.OutDir, "frames", sid+"-000003-preview.jpg")
+	// (c) uncommitted complete pair seq=3 with durable publish-intent.json (crashed before latest.json)
+	uncommFullName := sid + "-000003-full.jpg"
+	uncommPrevName := sid + "-000003-preview.jpg"
+	uncommFull := filepath.Join(store.OutDir, "frames", uncommFullName)
+	uncommPrev := filepath.Join(store.OutDir, "frames", uncommPrevName)
 	if err := os.WriteFile(uncommFull, jpg, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(uncommPrev, jpg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// (d) unrecognized file that MUST be preserved untouched
-	unrec := filepath.Join(store.OutDir, "frames", "operator-note.txt")
-	if err := os.WriteFile(unrec, []byte("keep"), 0o600); err != nil {
+	intentBytes, _ := json.Marshal(publishIntent{
+		SeriesID:    sid,
+		Seq:         3,
+		FullName:    uncommFullName,
+		PreviewName: uncommPrevName,
+	})
+	intentPath := filepath.Join(store.OutDir, ".tmp", publishIntentName)
+	if err := os.WriteFile(intentPath, intentBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// (d) unrecognized files in BOTH frames/ and .tmp/ that MUST be preserved untouched
+	unrecFrame := filepath.Join(store.OutDir, "frames", "operator-note.txt")
+	if err := os.WriteFile(unrecFrame, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unrecTmp := filepath.Join(store.OutDir, ".tmp", "operator-note.tmp")
+	if err := os.WriteFile(unrecTmp, []byte("keep-tmp"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := store.Reconcile(ret); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	for _, gone := range []string{tmpAlias, halfFull, uncommFull, uncommPrev} {
+	for _, gone := range []string{tmpAlias, halfFull, uncommFull, uncommPrev, intentPath} {
 		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
 			t.Fatalf("expected reconciled artifact removed: %s", gone)
 		}
 	}
-	for _, kept := range []string{pub.Latest.FullPath, pub.Latest.PreviewPath, unrec} {
+	for _, kept := range []string{pub.Latest.FullPath, pub.Latest.PreviewPath, unrecFrame, unrecTmp} {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Fatalf("expected artifact kept: %s (%v)", kept, err)
 		}
+	}
+}
+
+func TestReconcilePreservesFramesOnCorruptLatestJSON(t *testing.T) {
+	base := shortTempDir(t)
+	outDir := filepath.Join(base, "corrupt-latest")
+	store, err := OpenRootAndLock(outDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ret := RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2}
+	if err := store.InitSubdirsAndReconcile(ret); err != nil {
+		t.Fatal(err)
+	}
+	jpg := encodeJPEG(t, makeSolidImage(32, 32, color.RGBA{R: 70, G: 80, B: 90, A: 255}), 85)
+	sid := "s-20261216T100000Z-0123456789abcdef"
+	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), jpg, jpg, LatestManifest{Device: "Cam"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt latest.json -> Reconcile MUST fail closed and NEVER delete committed frames!
+	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), []byte("{not-valid-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
+		t.Fatalf("corrupt latest.json got %v, want storage_error", err)
+	}
+	for _, kept := range []string{p1.Latest.FullPath, p1.Latest.PreviewPath} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("corrupt latest.json recovery destroyed committed frame %s: %v", kept, err)
+		}
+	}
+
+	// Valid JSON but missing required schema/identity fields -> MUST also fail closed & preserve frames.
+	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), []byte(`{"schema":"wrong","series_id":"","seq":0}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
+		t.Fatalf("invalid-schema latest.json got %v, want storage_error", err)
+	}
+	if _, err := os.Lstat(p1.Latest.FullPath); err != nil {
+		t.Fatalf("invalid-schema latest.json destroyed committed frame: %v", err)
+	}
+}
+
+func TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedPrune(t *testing.T) {
+	base := shortTempDir(t)
+	outDir := filepath.Join(base, "mixed-recover")
+	store, err := OpenRootAndLock(outDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ret := RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2}
+	if err := store.InitSubdirsAndReconcile(ret); err != nil {
+		t.Fatal(err)
+	}
+	jpg := encodeJPEG(t, makeSolidImage(32, 32, color.RGBA{R: 60, G: 70, B: 80, A: 255}), 85)
+	sidA := "s-20261216T100000000000Z-000000000000000a"
+	sidB := "snap-20261216T100001000000Z-000000000000000b"
+	tA := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	tB := time.Date(2026, 12, 16, 10, 0, 1, 0, time.UTC)
+
+	// Series A commits seq 1 and seq 2, but series.json has stale last_seq=1.
+	pA1, err := store.PlanAndPublishFramePair(ret, sidA, 1, tA, jpg, jpg, LatestManifest{Device: "Cam"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pA2, err := store.PlanAndPublishFramePair(ret, sidA, 2, tA.Add(time.Millisecond), jpg, jpg, LatestManifest{Device: "Cam"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteAtomicJSON("series.json", SeriesManifest{
+		Schema:   SchemaSeries,
+		SeriesID: sidA,
+		State:    StateStopped,
+		LastSeq:  1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Later Snap B commits latest.json -> B:1.
+	pB1, err := store.PlanAndPublishFramePair(ret, sidB, 1, tB, jpg, jpg, LatestManifest{Device: "Cam"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reconcile MUST preserve A:1, A:2, AND B:1 (never delete A:2 due to stale series.json.last_seq!).
+	if err := store.Reconcile(ret); err != nil {
+		t.Fatalf("Reconcile mixed series: %v", err)
+	}
+	for _, kept := range []string{pA1.Latest.FullPath, pA2.Latest.FullPath, pB1.Latest.FullPath} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("mixed-series reconcile deleted committed frame %s: %v", kept, err)
+		}
+	}
+
+	// Simulate interrupted prune: latest.json already committed B:1, and publish-intent.json
+	// records that A:1 was scheduled to be pruned during B:1's commit.
+	// Even if Reconcile is now called with a LOOSER policy (MaxFrames: 100), it MUST finish pruning A:1!
+	intentBytes, _ := json.Marshal(publishIntent{
+		SeriesID:    sidB,
+		Seq:         1,
+		FullName:    filepath.Base(pB1.Latest.FullPath),
+		PreviewName: filepath.Base(pB1.Latest.PreviewPath),
+		PrunePairs: []prunePairRef{{
+			FullName:    filepath.Base(pA1.Latest.FullPath),
+			PreviewName: filepath.Base(pA1.Latest.PreviewPath),
+		}},
+	})
+	if err := os.WriteFile(filepath.Join(store.OutDir, ".tmp", publishIntentName), intentBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	looser := RetentionConfig{MaxFrames: 100, MaxBytes: 10 << 20, MinRetain: 10}
+	if err := store.Reconcile(looser); err != nil {
+		t.Fatalf("Reconcile interrupted prune: %v", err)
+	}
+	if _, err := os.Lstat(pA1.Latest.FullPath); !os.IsNotExist(err) {
+		t.Fatal("interrupted prune failed to delete scheduled A:1 pair")
+	}
+	for _, kept := range []string{pA2.Latest.FullPath, pB1.Latest.FullPath} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("interrupted prune deleted surviving frame %s: %v", kept, err)
+		}
+	}
+}
+
+func TestCompareFramePairsTransitiveEqualSecondAndReorderedMtime(t *testing.T) {
+	tSame := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	items := []framePair{
+		{seriesID: "s-20261216T100000Z-000000000000000b", seq: 1, idTime: tSame},
+		{seriesID: "s-20261216T100000Z-000000000000000a", seq: 2, idTime: tSame},
+		{seriesID: "s-20261216T100000Z-000000000000000a", seq: 1, idTime: tSame},
+	}
+	// Verify strict transitivity and antisymmetry over every triple.
+	for i := range items {
+		for j := range items {
+			cIJ := compareFramePairs(items[i], items[j])
+			cJI := compareFramePairs(items[j], items[i])
+			if cIJ != -cJI {
+				t.Fatalf("antisymmetry violated for (%d,%d): %d vs %d", i, j, cIJ, cJI)
+			}
+			for k := range items {
+				cJK := compareFramePairs(items[j], items[k])
+				cIK := compareFramePairs(items[i], items[k])
+				if cIJ < 0 && cJK < 0 && !(cIK < 0) {
+					t.Fatalf("transitivity violated: %v < %v < %v but cmp(i,k)=%d", items[i], items[j], items[k], cIK)
+				}
+			}
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return compareFramePairs(items[i], items[j]) < 0 })
+	if items[0].seriesID != "s-20261216T100000Z-000000000000000a" || items[0].seq != 1 || items[1].seq != 2 || items[2].seriesID != "s-20261216T100000Z-000000000000000b" {
+		t.Fatalf("unexpected sorted order: %+v", items)
+	}
+}
+
+func TestReadOwnedJSONRefusesFIFOWithoutBlockingAndFrameModeCustody(t *testing.T) {
+	base := shortTempDir(t)
+	outDir := filepath.Join(base, "fifo-test")
+	store, err := OpenRootAndLock(outDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ret := RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2}
+	if err := store.InitSubdirsAndReconcile(ret); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a FIFO (named pipe) at latest.json -> ReadLatest MUST fail closed
+	// immediately with unsafe_path instead of blocking for a writer!
+	fifoPath := filepath.Join(store.OutDir, "latest.json")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	start := time.Now()
+	if _, err := store.ReadLatest(); ErrorCodeOf(err) != CodeUnsafePath {
+		t.Fatalf("FIFO latest.json got %v, want unsafe_path", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("FIFO check took %s (should reject immediately without blocking)", elapsed)
+	}
+	_ = os.Remove(fifoPath)
+
+	// Recognized frame file with loose permissions (0644) MUST fail custody check in Reconcile.
+	badFrame := filepath.Join(store.OutDir, "frames", "s-20261216T100000Z-0123456789abcdef-000001-full.jpg")
+	if err := os.WriteFile(badFrame, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badFrame, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeUnsafePermissions {
+		t.Fatalf("0644 frame file got %v, want unsafe_permissions", err)
 	}
 }
 

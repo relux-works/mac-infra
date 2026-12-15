@@ -16,6 +16,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var (
+	kqueueOpenFn = unix.Kqueue
+	keventFn     = unix.Kevent
+	procKillFn   = syscall.Kill
+	procWaitFn   = func(cmd *exec.Cmd) error { return cmd.Wait() }
+)
+
 type ProcSpec struct {
 	Path       string
 	Args       []string
@@ -32,6 +39,8 @@ type ProcResult struct {
 	Stderr          []byte
 	StdoutTruncated bool
 	StderrTruncated bool
+	StdinErr        error
+	ReadErr         error
 	ExitCode        int
 	TimedOut        bool
 	Canceled        bool
@@ -124,24 +133,26 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 	var ioWG sync.WaitGroup
 	var outBuf, errBuf bytes.Buffer
 	var outTrunc, errTrunc bool
+	var outReadErr, errReadErr, stdinWriteErr error
 
 	ioWG.Add(2)
 	go func() {
 		defer ioWG.Done()
-		outTrunc = drainBounded(outR, &outBuf, spec.MaxStdout, nil)
+		outTrunc, outReadErr = drainBounded(outR, &outBuf, spec.MaxStdout, nil)
 		_ = outR.Close()
 	}()
 	go func() {
 		defer ioWG.Done()
-		errTrunc = drainBounded(errR, &errBuf, spec.MaxStderr, spec.OnStderr)
+		errTrunc, errReadErr = drainBounded(errR, &errBuf, spec.MaxStderr, spec.OnStderr)
 		_ = errR.Close()
 	}()
 
 	var stdinOnce sync.Once
+	var stdinCloseErr error
 	closeStdin := func() {
 		stdinOnce.Do(func() {
 			if inW != nil {
-				_ = inW.Close()
+				stdinCloseErr = inW.Close()
 			}
 		})
 	}
@@ -149,7 +160,9 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 		ioWG.Add(1)
 		go func() {
 			defer ioWG.Done()
-			_, _ = inW.Write(spec.Stdin)
+			if _, wErr := inW.Write(spec.Stdin); wErr != nil {
+				stdinWriteErr = wErr
+			}
 			closeStdin()
 		}()
 	}
@@ -164,7 +177,7 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 	finalizeAndReap := func(canceled bool, timedOut bool, setupErr error) (ProcResult, error) {
 		closeStdin()
 		// Reap leader ONCE strictly AFTER all -pgid signals have completed.
-		waitErr := cmd.Wait()
+		waitErr := procWaitFn(cmd)
 
 		// Wait briefly for IO goroutines to hit EOF after group termination;
 		// if an escaped process outside -pgid still holds a pipe open, close
@@ -181,6 +194,8 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 		res.Stderr = errBuf.Bytes()
 		res.StdoutTruncated = outTrunc
 		res.StderrTruncated = errTrunc
+		res.StdinErr = errors.Join(stdinWriteErr, stdinCloseErr)
+		res.ReadErr = errors.Join(outReadErr, errReadErr)
 		res.Canceled = canceled
 		res.TimedOut = timedOut
 		res.WaitErr = waitErr
@@ -212,7 +227,7 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 		terminateGroupBeforeReap(pgid, spec.GraceDelay, nil)
 		return finalizeAndReap(true, false, wakeErr)
 	}
-	kq, kqErr := unix.Kqueue()
+	kq, kqErr := kqueueOpenFn()
 	if kqErr != nil {
 		_ = wakeR.Close()
 		_ = wakeW.Close()
@@ -316,11 +331,11 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 
 	if canceled {
 		// Leader is STILL unreaped -> pgid is pinned. Escalate SIGTERM -> grace -> SIGKILL.
-		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		_ = procKillFn(-pgid, syscall.SIGTERM)
 		if !leaderExited {
 			waitProcExitWithGrace(kq, pgid, spec.GraceDelay)
 		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = procKillFn(-pgid, syscall.SIGKILL)
 	} else {
 		// Normal leader exit: allow brief drain for buffered stdout/stderr, then
 		// unconditionally finalize any lingering group members in -pgid BEFORE reaping.
@@ -331,7 +346,7 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 			timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 		case <-time.After(250 * time.Millisecond):
 		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = procKillFn(-pgid, syscall.SIGKILL)
 	}
 
 	cleanupKqueue()
@@ -366,19 +381,19 @@ func waitProcExitWithGrace(kq int, pgid int, grace time.Duration) {
 }
 
 func terminateGroupBeforeReap(pgid int, grace time.Duration, _ error) {
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	_ = procKillFn(-pgid, syscall.SIGTERM)
 	if grace > 200*time.Millisecond {
 		grace = 200 * time.Millisecond
 	}
 	if grace > 0 {
 		time.Sleep(grace)
 	}
-	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	_ = procKillFn(-pgid, syscall.SIGKILL)
 }
 
 func keventRetry(kq int, changes, events []unix.Kevent_t, timeout *unix.Timespec) (int, error) {
 	for {
-		n, err := unix.Kevent(kq, changes, events, timeout)
+		n, err := keventFn(kq, changes, events, timeout)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -388,8 +403,8 @@ func keventRetry(kq int, changes, events []unix.Kevent_t, timeout *unix.Timespec
 
 // drainBounded reads r until EOF so child processes never block on full pipes.
 // It stores at most maxBytes in dst, optionally scans lines for onLine, and
-// returns true if more than maxBytes were read.
-func drainBounded(r io.Reader, dst *bytes.Buffer, maxBytes int, onLine func(string)) bool {
+// returns (truncated, nonEOFErr).
+func drainBounded(r io.Reader, dst *bytes.Buffer, maxBytes int, onLine func(string)) (bool, error) {
 	buf := make([]byte, 16*1024)
 	var lineBuf []byte
 	const maxLineScan = 8192
@@ -424,7 +439,10 @@ func drainBounded(r io.Reader, dst *bytes.Buffer, maxBytes int, onLine func(stri
 			if onLine != nil && len(lineBuf) > 0 {
 				onLine(string(bytes.TrimRight(lineBuf, "\r")))
 			}
-			return truncated
+			if errors.Is(err, io.EOF) {
+				return truncated, nil
+			}
+			return truncated, err
 		}
 	}
 }

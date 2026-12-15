@@ -119,15 +119,112 @@ exit 1
 
 func TestVerifyOpenedDeviceNameMatchesSelected(t *testing.T) {
 	selected := CameraDevice{Index: 0, Name: "OBSBOT Meet 2 StreamCamera"}
+	// Real FFmpeg 8.1.2 -loglevel debug emits "1 reference frame" and color tags
+	// in Input #0, followed by Output #0 with different format/dimensions.
 	stderr := `[AVFoundation indev @ 0x100] 'OBSBOT Meet 2 StreamCamera' opened
-Stream #0:0: Video: rawvideo (UYVY / 0x59565955), uyvy422, 3840x2160, 30 fps
+Input #0, avfoundation, from 'OBSBOT Meet 2 StreamCamera:none':
+  Duration: N/A, start: 1.000000, bitrate: N/A
+  Stream #0:0, 1, 1/1000000: Video: rawvideo, 1 reference frame (UYVY / 0x59565955), uyvy422(tv, bt709/unknown/unknown), 3840x2160 [SAR 1:1 DAR 16:9], 0/1, 1000k tbn
+Output #0, image2pipe, to 'pipe:1':
+  Stream #0:0, 0, 1/30: Video: mjpeg, 1 reference frame, yuvj422p(pc), 640x480, q=2-31
 `
 	info, err := VerifyOpenedDevice(stderr, selected, "3840x2160", "uyvy422")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if info.OpenedName != selected.Name || info.PixelFormat != "uyvy422" {
+	if info.OpenedName != selected.Name || info.PixelFormat != "uyvy422" || info.InputWidth != 3840 || info.InputHeight != 2160 {
 		t.Fatalf("info=%+v", info)
+	}
+}
+
+func TestVerifyOpenedDeviceApostropheWhitespaceAndConflicts(t *testing.T) {
+	// Apostrophe and internal spaces MUST be preserved verbatim.
+	invStderr := `[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Alex's Bench Camera  Pro
+[AVFoundation indev @ 0x1] [1] Capture screen 0
+`
+	inv, ok := ParseAVFoundationDevices(invStderr)
+	if !ok || len(inv.Cameras) != 1 || inv.Cameras[0].Name != "Alex's Bench Camera  Pro" {
+		t.Fatalf("apostrophe/whitespace inventory mismatch: ok=%t cams=%+v", ok, inv.Cameras)
+	}
+	sel := inv.Cameras[0]
+	openStderr := `[AVFoundation indev @ 0x1] 'Alex's Bench Camera  Pro' opened
+Input #0, avfoundation, from 'Alex's Bench Camera  Pro:none':
+  Stream #0:0: Video: rawvideo (NV12), nv12(tv), 1920x1080, 30 fps
+`
+	info, err := VerifyOpenedDevice(openStderr, sel, "1920x1080", "nv12")
+	if err != nil || info.OpenedName != sel.Name || info.PixelFormat != "nv12" {
+		t.Fatalf("apostrophe verify failed: info=%+v err=%v", info, err)
+	}
+
+	// Conflicting video-open records MUST fail closed regardless of order.
+	conflict1 := "[AVFoundation indev @ 0x1] 'Other Cam' opened\n[AVFoundation indev @ 0x1] 'Alex's Bench Camera  Pro' opened\n"
+	if _, err := VerifyOpenedDevice(conflict1, sel, "", ""); ErrorCodeOf(err) != CodeDeviceIdentityMismatch {
+		t.Fatalf("conflict1 got %v, want device_identity_mismatch", err)
+	}
+	conflict2 := "[AVFoundation indev @ 0x1] 'Alex's Bench Camera  Pro' opened\n[AVFoundation indev @ 0x1] 'Other Cam' opened\n"
+	if _, err := VerifyOpenedDevice(conflict2, sel, "", ""); ErrorCodeOf(err) != CodeDeviceIdentityMismatch {
+		t.Fatalf("conflict2 got %v, want device_identity_mismatch", err)
+	}
+
+	// Silent pixel-format substitution (requested nv12, Input #0 reports uyvy422 without warning) MUST refuse.
+	silentSub := `[AVFoundation indev @ 0x1] 'Alex's Bench Camera  Pro' opened
+Input #0, avfoundation, from 'Alex's Bench Camera  Pro:none':
+  Stream #0:0, 1, 1/1000000: Video: rawvideo, 1 reference frame, uyvy422(tv), 1920x1080, 0/1, 1000k tbn
+`
+	if _, err := VerifyOpenedDevice(silentSub, sel, "1920x1080", "nv12"); ErrorCodeOf(err) != CodeFormatMismatch {
+		t.Fatalf("silent pixfmt substitution got %v, want format_mismatch", err)
+	}
+	// Missing Input #0 pixel format when explicit --pixel-format requested MUST also refuse.
+	if _, err := VerifyOpenedDevice("[AVFoundation indev @ 0x1] 'Alex's Bench Camera  Pro' opened\n", sel, "", "nv12"); ErrorCodeOf(err) != CodeFormatMismatch {
+		t.Fatalf("missing pixfmt diagnostic got %v, want format_mismatch", err)
+	}
+
+	// ListDevices rejects explicit nonpositive timeout.
+	dir := shortTempDir(t)
+	fake := writeExecScript(t, dir, "fake-ff", "exit 1")
+	if _, err := ListDevices(context.Background(), fake, 0); ErrorCodeOf(err) != CodeInvalidArgs || ExitCodeOf(err) != 2 {
+		t.Fatalf("zero timeout got %v, want invalid_args/2", err)
+	}
+	if _, err := ListDevices(context.Background(), fake, -time.Second); ErrorCodeOf(err) != CodeInvalidArgs || ExitCodeOf(err) != 2 {
+		t.Fatalf("negative timeout got %v, want invalid_args/2", err)
+	}
+
+	// Incremental scanner handles >256 KiB of preceding debug noise without losing inventory.
+	noisy := writeExecScript(t, dir, "noisy-inv", `
+i=0
+while [ "$i" -lt 300 ]; do
+  printf '[debug] %01000d\n' "$i" >&2
+  i=$((i + 1))
+done
+cat >&2 <<'INV'
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Tail Camera After Noise
+[AVFoundation indev @ 0x1] [1] Capture screen 0
+INV
+exit 1
+`)
+	noisyInv, err := ListDevices(context.Background(), noisy, 5*time.Second)
+	if err != nil || len(noisyInv.Cameras) != 1 || noisyInv.Cameras[0].Name != "Tail Camera After Noise" {
+		t.Fatalf("incremental inventory failed after >256KiB noise: inv=%+v err=%v", noisyInv, err)
+	}
+}
+
+func TestSelectCameraExactRefusesSubstringSwap(t *testing.T) {
+	inv, ok := ParseAVFoundationDevices(`[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Bench Cam 4K
+`)
+	if !ok {
+		t.Fatal("parse failed")
+	}
+	// Initial SelectCamera allows substring match ("Bench Cam" -> "Bench Cam 4K"),
+	// but SelectCameraExact for a running series MUST refuse substring replacement!
+	if _, err := SelectCameraExact(inv, "Bench Cam"); ErrorCodeOf(err) != CodeDeviceNotFound || ExitCodeOf(err) != 2 {
+		t.Fatalf("SelectCameraExact accepted substring swap: err=%v", err)
+	}
+	got, err := SelectCameraExact(inv, "Bench Cam 4K")
+	if err != nil || got.Name != "Bench Cam 4K" {
+		t.Fatalf("SelectCameraExact exact match failed: got=%+v err=%v", got, err)
 	}
 }
 

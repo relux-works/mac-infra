@@ -43,7 +43,8 @@ const (
 	MaxFFmpegStderr    = 256 << 10
 	MaxHookOutputBytes = 64 << 10
 	MaxImageDimension  = 8192
-	MaxImagePixels     = 33_554_432 // 32 MP
+	MaxImagePixels     = 32_000_000 // exact 32 MP ceiling per SPEC-008
+	MaxWarmupFrames    = 300
 	MaxControlLineSize = 4096
 	MaxDarwinSunPath   = 104 // darwin sockaddr_un.sun_path including NUL
 
@@ -310,9 +311,9 @@ type SeriesManifest struct {
 	RetentionPruned      int64        `json:"retention_pruned"`
 	RetentionWarnings    int64        `json:"retention_warnings"`
 	LastSeq              int64        `json:"last_seq"`
-	LastRetentionWarning string       `json:"last_retention_warning,omitempty"`
-	LastErrorCode        Code         `json:"last_error_code,omitempty"`
-	LastError            string       `json:"last_error,omitempty"`
+	LastRetentionWarning string       `json:"last_retention_warning"`
+	LastErrorCode        Code         `json:"last_error_code"`
+	LastError            string       `json:"last_error"`
 }
 
 type ControlRequest struct {
@@ -325,7 +326,7 @@ type ControlResponse struct {
 	SeriesID string      `json:"series_id,omitempty"`
 	State    SeriesState `json:"state,omitempty"`
 	PID      int         `json:"pid,omitempty"`
-	LastSeq  int64       `json:"last_seq,omitempty"`
+	LastSeq  int64       `json:"last_seq"`
 	Code     Code        `json:"code,omitempty"`
 	Error    string      `json:"error,omitempty"`
 }
@@ -345,6 +346,7 @@ type ReadinessReply struct {
 type StatusReport struct {
 	OutDir           string          `json:"out_dir"`
 	Running          bool            `json:"running"`
+	CaptureBusy      bool            `json:"capture_busy"`
 	UncertainCleanup bool            `json:"uncertain_cleanup"`
 	Series           *SeriesManifest `json:"series,omitempty"`
 	Latest           *LatestManifest `json:"latest,omitempty"`
@@ -362,8 +364,8 @@ var (
 	namePattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	sizePattern        = regexp.MustCompile(`^([0-9]{2,5})x([0-9]{2,5})$`)
 	pixelFormatPattern = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
-	seriesIDPattern    = regexp.MustCompile(`^(s|snap)-([0-9]{8}T[0-9]{6}Z)-([0-9a-f]{16})$`)
-	frameFilePattern   = regexp.MustCompile(`^((?:s|snap)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16})-([0-9]{6,})-(full|preview)\.jpg$`)
+	seriesIDPattern    = regexp.MustCompile(`^(s|snap)-([0-9]{8}T[0-9]{6}(?:[0-9]{6})?Z)-([0-9a-f]{16})$`)
+	frameFilePattern   = regexp.MustCompile(`^((?:s|snap)-[0-9]{8}T[0-9]{6}(?:[0-9]{6})?Z-[0-9a-f]{16})-([0-9]{6,})-(full|preview)\.jpg$`)
 )
 
 func GenerateID(prefix string, now time.Time) (string, error) {
@@ -374,7 +376,8 @@ func GenerateID(prefix string, now time.Time) (string, error) {
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", NewError(CodeStorageError, "generate series id", err)
 	}
-	return fmt.Sprintf("%s-%s-%s", prefix, now.UTC().Format("20060102T150405Z"), hex.EncodeToString(buf[:])), nil
+	u := now.UTC()
+	return fmt.Sprintf("%s-%s%06dZ-%s", prefix, u.Format("20060102T150405"), u.Nanosecond()/1000, hex.EncodeToString(buf[:])), nil
 }
 
 func ParseSeriesIDTime(id string) (time.Time, bool) {
@@ -382,7 +385,19 @@ func ParseSeriesIDTime(id string) (time.Time, bool) {
 	if m == nil {
 		return time.Time{}, false
 	}
-	t, err := time.Parse("20060102T150405Z", m[2])
+	ts := m[2]
+	if len(ts) == 22 { // YYYYMMDDTHHMMSSuuuuuuZ
+		base, err := time.Parse("20060102T150405", ts[:15])
+		if err != nil {
+			return time.Time{}, false
+		}
+		usec, err := strconv.Atoi(ts[15:21])
+		if err != nil {
+			return time.Time{}, false
+		}
+		return base.UTC().Add(time.Duration(usec) * time.Microsecond), true
+	}
+	t, err := time.Parse("20060102T150405Z", ts)
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -495,8 +510,8 @@ func ValidateCaptureConfig(c *CaptureConfig) error {
 	if c.PixelFormat != "" && !pixelFormatPattern.MatchString(c.PixelFormat) {
 		return NewError(CodeInvalidArgs, fmt.Sprintf("invalid --pixel-format %q", c.PixelFormat), nil)
 	}
-	if c.WarmupFrames < 0 || c.WarmupFrames > 300 {
-		return NewError(CodeInvalidArgs, "--warmup-frames must be in 0..300", nil)
+	if c.WarmupFrames < 0 || c.WarmupFrames > MaxWarmupFrames {
+		return NewError(CodeInvalidArgs, fmt.Sprintf("--warmup-frames must be in 0..%d", MaxWarmupFrames), nil)
 	}
 	if c.PreviewWidth < 64 || c.PreviewWidth > MaxImageDimension {
 		return NewError(CodeInvalidArgs, "--preview-width must be in 64..8192", nil)
@@ -515,6 +530,9 @@ func ValidateCaptureConfig(c *CaptureConfig) error {
 		return err
 	}
 	c.OutDir = canon
+	// Normalize to canonical OutDir so serialized configs (e.g. passed to _supervise)
+	// never carry both Name and OutDir.
+	c.Name = ""
 	return nil
 }
 
