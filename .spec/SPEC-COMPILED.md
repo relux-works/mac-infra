@@ -1,7 +1,7 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `276`
+- **Board Sequence (`board_seq`):** `278`
 - **Published Nodes:** `17` (`17` support edges)
 
 ## Table of Contents
@@ -25,7 +25,7 @@
   - [`CONF-005` — CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite](./specs/CONF-005.md) (`accepted`)
   - [`CONF-006` — CONF-006: Diagnostics, Profiling, Cleanup Planning & Policy Journal Conformance Suite](./specs/CONF-006.md) (`accepted`)
   - [`CONF-007` — CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite](./specs/CONF-007.md) (`accepted`)
-  - [`CONF-008` — CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite](./specs/CONF-008.md) (`accepted`)
+  - [`CONF-008` — CONF-008: Local camera capture, retention & frame-event hook conformance suite](./specs/CONF-008.md) (`accepted`)
 
 ---
 
@@ -1119,15 +1119,15 @@ This specification defines the clean-room normative contract for local macOS cam
 
 ---
 
-### CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite
+### CONF-008: Local camera capture, retention & frame-event hook conformance suite
 
-- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r3` (`rev_hloxz7wywu7rvvaap5fx2yveni`)
+- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_6mhxxme67cxvasxntrvjilcf2y`)
 - **Grounded On:** `SPEC-008`
 
 # CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite
 
 - **Governing Specification:** `SPEC-008` (`MB-CAM-001`..`MB-CAM-011`)
-- **Runner Tool:** `TOOL-009` (`go vet ./internal/cameracapture ./cmd/mac-camera-capture && go test -race -count=1 -v ./internal/cameracapture ./cmd/mac-camera-capture` executed via tracked-only `git archive` on Secondary Verification Host; static setup/deinit assertions in `scripts/setup_test.go` and `scripts/deinit_test.go` excluding live `launchctl`)
+- **Runner Tool:** `TOOL-009` (`go vet ./internal/cameracapture ./cmd/mac-camera-capture ./scripts && go test -race -count=1 -v ./internal/cameracapture ./cmd/mac-camera-capture` + isolated `TestSetupScopedInstallCameraCapture` and `TestSetupAndDeinitIncludeCameraCapture` on Secondary Verification Host, excluding live `launchctl`)
 - **Vector & Suite Paths:**
   - `internal/cameracapture/devices_test.go`
   - `internal/cameracapture/storage_test.go`
@@ -1137,9 +1137,9 @@ This specification defines the clean-room normative contract for local macOS cam
   - `internal/cameracapture/hook_test.go`
   - `internal/cameracapture/series_test.go`
   - `cmd/mac-camera-capture/main_test.go`
-  - `scripts/setup_test.go`, `scripts/deinit_test.go` (camera-scoped static/isolated checks)
-- **Positive Suites:** `TestParseAVFoundationDevicesVideoCamerasOnly`, `TestSelectCameraByIndexAndUniqueName`, `TestDevicesJSONCommand`, `TestVerifyOpenedDeviceNameMatchesSelected`, `TestCanonicalTempParentAndOwnedFDs`, `TestAtomicFramePairAndLatestLast`, `TestSnapSerializesWithSeriesLock`, `TestImmutableExclusiveCrossSeriesFilenames`, `TestReconcileOrphansAndHalfPairsUnderLock`, `TestSeriesStartVerifiesFirstDetachedCapture`, `TestExposureStabilityPassesSettledPair`, `TestMarkerAwareJPEGSplitterAndBounds`, `TestStaticDiffOffByDefault`, `TestStaticDiffGlobalAndTileRearmAndMaxSkip`, `TestRetentionPrunesOldestChronologicallyAcrossSeries`, `TestRetentionMinRetainPrecedenceWarns`, `TestReaderDetectsStalePrunedFrameRelativeToSeries`, `TestMonotonicTicksSkipMissedAndCapByDuration`, `TestProcessGroupKillBeforeReapTerminatesGrandchild`, `TestProcessGroupFinalizesDetachedMemberOnNormalExit`, `TestSeriesStopGracefulTerminalBeforeLockRelease`, `TestSeriesStopDuringStarting`, `TestSeriesStopIdempotentOnTerminal`, `TestHookNonNilSanitizedEnvAllowlistAndJSONPayload`, `TestHookCoalesceMaxOneInFlightOnePending`, `TestHookTimeoutKillsProcessGroupAndDrainsOverCapOutput`, `TestSetupAndDeinitIncludeCameraCapture`.
-- **Negative & Refusal Suites:** `TestRefuseScreenCaptureDevice`, `TestRefuseAudioOnlyDevice`, `TestRefuseAmbiguousAndMissingDevice`, `TestRefuseCameraPermissionDeniedTCC`, `TestRefuseOpenedDeviceIdentityMismatchOrScreenSwap`, `TestRefuseOutDirSymlinkAndUserSymlinkAncestor`, `TestRefuseDangerousRootAndLooseModes`, `TestRefuseControlSocketPathTooLong`, `TestRefuseLockContentionBeforeSubdirMutation`, `TestRefuseUnsafeExistingManifestLeaf`, `TestRefuseAllBlackOrUnstableExposure`, `TestRefuseFormatMismatch`, `TestRefuseCorruptOrExcessJPEGStream`, `TestRefuseInvalidMinDiffAndMaxSkipBounds`, `TestSeriesStartAbandonmentTimeoutKillsSupervisor`, `TestRefuseMaxFramesLessThanMinRetain`, `TestStrictMaxBytesRefusesBeforePublish`, `TestSeriesLockNotInheritedByChildren`, `TestSeriesStopRefusesSuccessorMismatch`, `TestSeriesStopReportsUncertainCleanupOnAbruptDeath`, `TestRefuseUnboundedOrInvalidDurationAndInterval`, `TestHookRefusesRelativeOrMissingExecutable`, `TestHookNoShellMetacharInterpretation`, `TestZeroExternalRuntimeSurface`.
+  - `scripts/setup_test.go`, `scripts/deinit_test.go` (isolated camera-scoped install and static deinit checks)
+- **Positive Suites:** `TestParseAVFoundationDevicesVideoCamerasOnly`, `TestSelectCameraByIndexAndUniqueName`, `TestDevicesJSONCommand`, `TestVerifyOpenedDeviceNameMatchesSelected`, `TestCanonicalTempParentAndOwnedFDs`, `TestAtomicFramePairAndLatestLast`, `TestSnapSerializesWithSeriesLock`, `TestImmutableExclusiveCrossSeriesFilenames`, `TestReconcileOrphansAndHalfPairsUnderLock`, `TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedPrune`, `TestCompareFramePairsTransitiveEqualSecondAndReorderedMtime`, `TestSeriesStartVerifiesFirstDetachedCapture`, `TestSeriesStartAndStopByName`, `TestExposureStabilityPassesSettledPair`, `TestMarkerAwareJPEGSplitterAndBounds`, `TestStaticDiffOffByDefault`, `TestStaticDiffGlobalAndTileRearmAndMaxSkip`, `TestRetentionPrunesOldestChronologicallyAcrossSeries`, `TestRetentionMinRetainPrecedenceWarns`, `TestReaderDetectsStalePrunedFrameRelativeToSeries`, `TestMonotonicTicksSkipMissedAndCapByDuration`, `TestProcessGroupKillBeforeReapTerminatesGrandchild`, `TestProcessGroupFinalizesDetachedMemberOnNormalExit`, `TestProcessGroupExactKillBeforeReapOrderingAndKqueueFailure`, `TestSeriesStopGracefulTerminalBeforeLockRelease`, `TestSeriesStopDuringStarting`, `TestSeriesStopIdempotentOnTerminal`, `TestSeriesGoldenWireJSONFields`, `TestHookNonNilSanitizedEnvAllowlistAndJSONPayload`, `TestHookCoalesceMaxOneInFlightOnePending`, `TestHookTimeoutKillsProcessGroupAndDrainsOverCapOutput`, `TestSetupAndDeinitIncludeCameraCapture`, `TestSetupScopedInstallCameraCapture`.
+- **Negative & Refusal Suites:** `TestRefuseScreenCaptureDevice`, `TestRefuseAudioOnlyDevice`, `TestRefuseAmbiguousAndMissingDevice`, `TestRefuseCameraPermissionDeniedTCC`, `TestRefuseOpenedDeviceIdentityMismatchOrScreenSwap`, `TestVerifyOpenedDeviceApostropheWhitespaceAndConflicts`, `TestSelectCameraExactRefusesSubstringSwap`, `TestRefuseOutDirSymlinkAndUserSymlinkAncestor`, `TestRefuseDangerousRootAndLooseModes`, `TestRefuseControlSocketPathTooLong`, `TestRefuseLockContentionBeforeSubdirMutation`, `TestRefuseUnsafeExistingManifestLeaf`, `TestReconcilePreservesFramesOnCorruptLatestJSON`, `TestReadOwnedJSONRefusesFIFOWithoutBlockingAndFrameModeCustody`, `TestRefuseAllBlackOrUnstableExposure`, `TestRefuseFormatMismatch`, `TestCaptureSteadyStateArgsOverflowAndSilentPixFmt`, `TestRefuseCorruptOrExcessJPEGStream`, `TestRefuseInvalidMinDiffAndMaxSkipBounds`, `TestSeriesStartAbandonmentTimeoutKillsSupervisor`, `TestSeriesStartMalformedIncompleteAndRefusalReadiness`, `TestSeriesSupervisorAbandonmentOnClosedReadyPipe`, `TestSeriesTickRefusesSubstringCameraSwap`, `TestRefuseMaxFramesLessThanMinRetain`, `TestStrictMaxBytesRefusesBeforePublish`, `TestSeriesLockNotInheritedByChildren`, `TestSeriesStopRefusesSuccessorMismatch`, `TestSeriesStopDisappearingSocketInFlightSuccessionAndTimeout`, `TestSeriesStopReportsUncertainCleanupOnAbruptDeath`, `TestRefuseUnboundedOrInvalidDurationAndInterval`, `TestHookRefusesRelativeOrMissingExecutable`, `TestHookNoShellMetacharInterpretation`, `TestHookIncompleteStdinWriteCountsAsFailure`, `TestCLIFlagErrorsJSONNonPositiveTimeoutsAndWriteFailure`, `TestZeroExternalRuntimeSurface`.
 
 ---
 
