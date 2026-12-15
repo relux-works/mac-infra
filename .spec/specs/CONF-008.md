@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-008 type=conformance state=accepted rev_no=2 rev_id=rev_np7fbglxep3zyqbyiwdxhcnek4 -->
+<!-- axiloom-spec-sync: key=CONF-008 type=conformance state=accepted rev_no=3 rev_id=rev_hloxz7wywu7rvvaap5fx2yveni -->
 
-> **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_np7fbglxep3zyqbyiwdxhcnek4`)
+> **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_hloxz7wywu7rvvaap5fx2yveni`)
 > **Grounded On:** [SPEC-008](./SPEC-008.md)
 
 # CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite

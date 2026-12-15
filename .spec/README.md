@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Mac Bastion` (`proj_xqgisz7wvigfq23tcoa52pgrhi`)
-- **Board Sequence (`board_seq`):** `271`
+- **Board Sequence (`board_seq`):** `273`
 - **Published Nodes:** `17` (`17` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -27,4 +27,4 @@
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6yymcy2k2ozy4yvn4lgzn6wody`) | CONF-005: Keyvault Golden Signer Contract 1, SSH Agent & KEK-1 Conformance Suite |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r1 (`rev_hah44nkvnf4devna5vwelneq44`) | CONF-006: Diagnostics, Profiling, Cleanup Planning & Policy Journal Conformance Suite |
 | [CONF-007](./specs/CONF-007.md) | `conformance` | `accepted` | `supported` | r1 (`rev_26yj4jgypfrbwge735u3yogimi`) | CONF-007: Retained Netfilter Digest Wire v1 Conformance Vector Suite |
-| [CONF-008](./specs/CONF-008.md) | `conformance` | `accepted` | `unsupported` | r2 (`rev_np7fbglxep3zyqbyiwdxhcnek4`) | CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite |
+| [CONF-008](./specs/CONF-008.md) | `conformance` | `accepted` | `supported` | r3 (`rev_hloxz7wywu7rvvaap5fx2yveni`) | CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite |

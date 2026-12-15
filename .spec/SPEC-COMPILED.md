@@ -1,7 +1,7 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `271`
+- **Board Sequence (`board_seq`):** `273`
 - **Published Nodes:** `17` (`17` support edges)
 
 ## Table of Contents
@@ -1118,7 +1118,7 @@ This specification defines the clean-room normative contract for local macOS cam
 
 ### CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite
 
-- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r2` (`rev_np7fbglxep3zyqbyiwdxhcnek4`)
+- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_hloxz7wywu7rvvaap5fx2yveni`)
 - **Grounded On:** `SPEC-008`
 
 # CONF-008: Local Camera Capture, Retention & Frame-Event Hook Conformance Suite
