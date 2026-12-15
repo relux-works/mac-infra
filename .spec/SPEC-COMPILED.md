@@ -1,7 +1,7 @@
 # Mac Bastion — Unified Compiled Specification
 
 - **Project ID:** `proj_xqgisz7wvigfq23tcoa52pgrhi`
-- **Board Sequence (`board_seq`):** `283`
+- **Board Sequence (`board_seq`):** `287`
 - **Published Nodes:** `17` (`17` support edges)
 
 ## Table of Contents
