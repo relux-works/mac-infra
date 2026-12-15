@@ -331,9 +331,11 @@ func CaptureSingleShot(ctx context.Context, cfg CaptureConfig, inv DeviceInvento
 			return CapturedFrame{}, NewError(CodeDeviceIdentityMismatch, "ffmpeg emitted truncated diagnostic line; cannot verify identity", nil)
 		}
 		if runErr != nil {
-			// Check if failure was due to audio/screen/format refusal before generic ffmpeg_failed.
+			// Check if failure was due to audio/screen/explicit format refusal before generic ffmpeg_failed.
 			if _, vErr := diag.verify(dev, cfg.Size, cfg.PixelFormat); vErr != nil {
-				if ErrorCodeOf(vErr) != CodeDeviceIdentityMismatch {
+				vc := ErrorCodeOf(vErr)
+				if vc == CodeScreenCaptureForbidden || vc == CodeAudioDeviceForbidden ||
+					(vc == CodeFormatMismatch && (diag.sizeRejected || diag.pixFmtRejected || diag.pixFmtOverride || diag.configFallback)) {
 					return CapturedFrame{}, vErr
 				}
 			}

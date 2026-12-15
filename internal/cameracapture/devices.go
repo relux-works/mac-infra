@@ -447,11 +447,15 @@ func (d *avfCaptureDiagScanner) verify(selected CameraDevice, requestedSize, req
 			inconsistentRec = true
 		}
 	}
-	if hasRec {
-		info.PixelFormat = rec.pixFmt
-		info.InputWidth = rec.width
-		info.InputHeight = rec.height
+	if !hasRec {
+		return info, NewError(CodeFormatMismatch, "FFmpeg did not report Input #0 video stream record", nil)
 	}
+	if inconsistentRec {
+		return info, NewError(CodeFormatMismatch, "contradictory Input #0 video stream records in FFmpeg diagnostics", nil)
+	}
+	info.PixelFormat = rec.pixFmt
+	info.InputWidth = rec.width
+	info.InputHeight = rec.height
 
 	if requestedSize != "" {
 		if d.sizeRejected {
@@ -460,12 +464,9 @@ func (d *avfCaptureDiagScanner) verify(selected CameraDevice, requestedSize, req
 		if d.configFallback {
 			return info, NewError(CodeFormatMismatch, fmt.Sprintf("camera rejected requested configuration (--size %s)", requestedSize), nil)
 		}
-		if inconsistentRec {
-			return info, NewError(CodeFormatMismatch, "contradictory Input #0 video stream records in FFmpeg diagnostics", nil)
-		}
 		reqW, reqH, err := ParseSize(requestedSize)
 		if err == nil {
-			if !hasRec || info.InputWidth <= 0 || info.InputHeight <= 0 {
+			if info.InputWidth <= 0 || info.InputHeight <= 0 {
 				return info, NewError(CodeFormatMismatch, fmt.Sprintf("missing Input #0 video dimensions for requested --size %s", requestedSize), nil)
 			}
 			if info.InputWidth != reqW || info.InputHeight != reqH {
@@ -480,10 +481,7 @@ func (d *avfCaptureDiagScanner) verify(selected CameraDevice, requestedSize, req
 		if d.pixFmtOverride {
 			return info, NewError(CodeFormatMismatch, fmt.Sprintf("camera overrode requested --pixel-format %s", requestedPixFmt), nil)
 		}
-		if inconsistentRec {
-			return info, NewError(CodeFormatMismatch, "contradictory Input #0 video stream records in FFmpeg diagnostics", nil)
-		}
-		if !hasRec || info.PixelFormat != requestedPixFmt {
+		if info.PixelFormat != requestedPixFmt {
 			return info, NewError(CodeFormatMismatch, fmt.Sprintf("negotiated input pixel format %q != requested --pixel-format %q", info.PixelFormat, requestedPixFmt), nil)
 		}
 	}

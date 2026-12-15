@@ -252,16 +252,6 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 		}
 	}
 
-	// Revalidate cancellation and absolute startTimeout before detaching.
-	if err := ctx.Err(); err != nil {
-		tErr := terminateAndReapSupervisor(cmd, 200*time.Millisecond)
-		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "series start canceled before detach", errors.Join(err, tErr))
-	}
-	if !time.Now().Before(startDeadline) {
-		tErr := terminateAndReapSupervisor(cmd, 200*time.Millisecond)
-		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "detached supervisor timed out before detach", tErr)
-	}
-
 	var reply ReadinessReply
 	if err := json.Unmarshal(res.line, &reply); err != nil {
 		tErr := terminateAndReapSupervisor(cmd, 5*time.Second)
@@ -287,6 +277,15 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 	if !validSuccess {
 		tErr := terminateAndReapSupervisor(cmd, 5*time.Second)
 		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "incomplete or inconsistent supervisor readiness success envelope", errors.Join(cfgErr, tErr))
+	}
+	// Revalidate cancellation and absolute startTimeout strictly BEFORE detaching.
+	if err := ctx.Err(); err != nil {
+		tErr := terminateAndReapSupervisor(cmd, 200*time.Millisecond)
+		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "series start canceled before detach", errors.Join(err, tErr))
+	}
+	if !time.Now().Before(startDeadline) {
+		tErr := terminateAndReapSupervisor(cmd, 200*time.Millisecond)
+		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "detached supervisor timed out before detach", tErr)
 	}
 	_ = cmd.Process.Release()
 	return reply, nil
