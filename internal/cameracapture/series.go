@@ -198,6 +198,7 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 		return tErr
 	}
 
+	startDeadline := time.Now().Add(startTimeout)
 	timer := time.NewTimer(startTimeout)
 	defer timer.Stop()
 
@@ -251,12 +252,22 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 		}
 	}
 
+	// Revalidate cancellation and absolute startTimeout before detaching.
+	if err := ctx.Err(); err != nil {
+		tErr := terminateAndReapSupervisor(cmd, 200*time.Millisecond)
+		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "series start canceled before detach", errors.Join(err, tErr))
+	}
+	if !time.Now().Before(startDeadline) {
+		tErr := terminateAndReapSupervisor(cmd, 200*time.Millisecond)
+		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "detached supervisor timed out before detach", tErr)
+	}
+
 	var reply ReadinessReply
 	if err := json.Unmarshal(res.line, &reply); err != nil {
 		tErr := terminateAndReapSupervisor(cmd, 5*time.Second)
 		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "malformed supervisor readiness reply", errors.Join(err, tErr))
 	}
-	// Validate complete correlated success envelope before detaching.
+	// Validate complete correlated success envelope (including both nested manifests) before detaching.
 	validSuccess := cfgErr == nil &&
 		reply.OK &&
 		seriesIDPattern.MatchString(reply.SeriesID) &&
@@ -268,6 +279,7 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 		reply.Latest.Seq == 1 &&
 		validateLatestManifest(cfg.Capture.OutDir, reply.Latest) == nil &&
 		reply.Series != nil &&
+		validateSeriesManifest(reply.Series) == nil &&
 		reply.Series.SeriesID == reply.SeriesID &&
 		reply.Series.State == StateRunning &&
 		reply.Series.PID == cmd.Process.Pid &&
@@ -322,7 +334,9 @@ func terminateAndReapSupervisor(cmd *exec.Cmd, initialWait time.Duration) error 
 	kq, kqErr := kqueueOpenFn()
 	if kqErr != nil {
 		termErr = errors.Join(termErr, kqErr)
-		_ = procKillFn(-pid, syscall.SIGTERM)
+		if tErr := procKillFn(-pid, syscall.SIGTERM); tErr != nil && !errors.Is(tErr, syscall.ESRCH) {
+			termErr = errors.Join(termErr, tErr)
+		}
 		time.Sleep(200 * time.Millisecond)
 		if kErr := procKillFn(-pid, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) {
 			termErr = errors.Join(termErr, kErr)
@@ -342,12 +356,14 @@ func terminateAndReapSupervisor(cmd *exec.Cmd, initialWait time.Duration) error 
 		Flags:  unix.EV_ADD | unix.EV_ONESHOT,
 		Fflags: unix.NOTE_EXIT,
 	}}
-	if _, err := keventRetry(kq, reg, nil, nil); err != nil {
+	if _, err := keventRetryDeadline(kq, reg, nil, time.Time{}); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			state = procWaitExited
 		} else {
 			termErr = errors.Join(termErr, err)
-			_ = procKillFn(-pid, syscall.SIGTERM)
+			if tErr := procKillFn(-pid, syscall.SIGTERM); tErr != nil && !errors.Is(tErr, syscall.ESRCH) {
+				termErr = errors.Join(termErr, tErr)
+			}
 			time.Sleep(200 * time.Millisecond)
 			if kErr := procKillFn(-pid, syscall.SIGKILL); kErr != nil && !errors.Is(kErr, syscall.ESRCH) {
 				termErr = errors.Join(termErr, kErr)
@@ -368,7 +384,9 @@ func terminateAndReapSupervisor(cmd *exec.Cmd, initialWait time.Duration) error 
 	}
 	if state != procWaitExited {
 		// Supervisor runs with Setsid: true so -pid targets its entire process group.
-		_ = procKillFn(-pid, syscall.SIGTERM)
+		if tErr := procKillFn(-pid, syscall.SIGTERM); tErr != nil && !errors.Is(tErr, syscall.ESRCH) {
+			termErr = errors.Join(termErr, tErr)
+		}
 		var wErr error
 		state, wErr = waitProcExitStatus(kq, pid, 2*time.Second)
 		if wErr != nil {
@@ -404,12 +422,10 @@ func waitProcExitStatus(kq int, pid int, grace time.Duration) (procWaitState, er
 	deadline := time.Now().Add(grace)
 	events := make([]unix.Kevent_t, 4)
 	for {
-		rem := time.Until(deadline)
-		if rem <= 0 {
+		if !time.Now().Before(deadline) {
 			return procWaitTimeout, nil
 		}
-		ts := unix.NsecToTimespec(rem.Nanoseconds())
-		n, err := keventRetry(kq, nil, events, &ts)
+		n, err := keventRetryDeadline(kq, nil, events, deadline)
 		if err != nil {
 			return procWaitError, err
 		}
@@ -526,14 +542,24 @@ func RunSupervisor(readinessFD, configFD int) int {
 	// Derive lifetime context directly from the absolute series deadline.
 	sup.lifeCtx, sup.lifeCancel = context.WithDeadline(context.Background(), deadlineMono)
 
+	// Initialize hookWorker strictly BEFORE exposing control or signal handlers
+	// so concurrent handlers never observe a nil or racing hookWorker assignment.
+	sup.hookWorker = NewHookWorker(sup.lifeCtx, cfg.Hook, deadlineMono, sup.recordHookStats)
+
 	if err := sup.commitManifest(); err != nil {
+		sup.lifeCancel()
+		sup.hookWorker.Close()
 		return failReady(err)
 	}
 
 	ctrl, err := ListenControl(store.OutFD(), store.OutDir, sup.handleControl)
 	if err != nil {
+		sup.lifeCancel()
+		sup.hookWorker.Close()
 		sup.setTerminalError(err)
-		_ = sup.commitManifest()
+		if mErr := sup.commitManifest(); mErr != nil {
+			err = NewError(ErrorCodeOf(err), err.Error(), mErr)
+		}
 		return failReady(err)
 	}
 	sup.ctrl = ctrl
@@ -557,8 +583,6 @@ func RunSupervisor(readinessFD, configFD int) int {
 		close(sigStop)
 		sigWG.Wait()
 	}
-
-	sup.hookWorker = NewHookWorker(sup.lifeCtx, cfg.Hook, deadlineMono, sup.recordHookStats)
 
 	finalize := func() int {
 		sup.hookWorker.StopAccepting()
@@ -709,7 +733,9 @@ func RunSupervisor(readinessFD, configFD int) int {
 					readyDeliveryErr = NewError(CodeSupervisorStartFailed, "launcher abandoned readiness pipe", rErr)
 					sup.requestStopLocked(StateStopped, CodeSupervisorStartFailed, readyDeliveryErr.Error())
 				} else if time.Now().Before(deadlineMono) {
-					sup.hookWorker.Enqueue(frameEventFromLatest(pub1.Latest))
+					if err := sup.enqueueHookLocked(frameEventFromLatest(pub1.Latest)); err != nil {
+						sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
+					}
 				}
 			}
 		}
@@ -870,7 +896,10 @@ func RunSupervisor(readinessFD, configFD int) int {
 						sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
 						fatalBreak = true
 					} else if time.Now().Before(deadlineMono) {
-						sup.hookWorker.Enqueue(frameEventFromLatest(pub.Latest))
+						if hErr := sup.enqueueHookLocked(frameEventFromLatest(pub.Latest)); hErr != nil {
+							sup.requestStopLocked(StateError, ErrorCodeOf(hErr), hErr.Error())
+							fatalBreak = true
+						}
 					} else {
 						sup.requestStopLocked(StateCompleted, "", "")
 						fatalBreak = true
@@ -1095,7 +1124,29 @@ func (s *supervisor) addMissedTicks(n int64) {
 	s.manifest.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 }
 
+// enqueueHookLocked must be called strictly while holding s.pubMu.
+func (s *supervisor) enqueueHookLocked(ev FrameEvent) error {
+	_, overrun := s.hookWorker.EnqueueAndReport(ev)
+	if !overrun {
+		return nil
+	}
+	s.mu.Lock()
+	s.manifest.HookOverruns++
+	s.manifest.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	stopping := s.stopping
+	s.mu.Unlock()
+	if stopping {
+		return nil
+	}
+	return s.commitManifest()
+}
+
+// recordHookStats is called strictly from the asynchronous HookWorker goroutine
+// (never while holding s.pubMu), so acquiring s.pubMu here serializes hook-stat
+// persistence and fatal stop transitions cleanly against readiness/tick publication.
 func (s *supervisor) recordHookStats(invocations, failures, overruns int64) {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
 	s.mu.Lock()
 	s.manifest.HookInvocations += invocations
 	s.manifest.HookFailures += failures
@@ -1105,8 +1156,7 @@ func (s *supervisor) recordHookStats(invocations, failures, overruns int64) {
 	s.mu.Unlock()
 	if !stopping {
 		if mErr := s.commitManifest(); mErr != nil {
-			s.recordFatalErr(mErr)
-			s.lifeCancel()
+			s.requestStopLocked(StateError, ErrorCodeOf(mErr), mErr.Error())
 		}
 	}
 }
@@ -1333,12 +1383,11 @@ func StopSeries(ctx context.Context, cfg StopConfig) (StopReport, error) {
 		}
 		resp, dErr := DialControl(store.OutFD(), canon, ControlRequest{Op: "stop", SeriesID: targetID}, deadline)
 		if dErr != nil {
-			var ce *Error
-			if errors.As(dErr, &ce) && (ce.Code == CodeUnsafePath || ce.Code == CodeUnsafePermissions || ce.Code == CodeControlSocketPathTooLong || ce.Code == CodeStopTimeout) {
-				return dErr
+			if isTransientControlDisconnect(dErr) {
+				// Socket disappeared or refused while supervisor is shutting down -> keep polling lock.
+				return nil
 			}
-			// Socket disappeared or refused while supervisor is shutting down -> keep polling lock.
-			return nil
+			return dErr
 		}
 		if !resp.OK {
 			if resp.Code == CodeSeriesIDMismatch {
@@ -1421,4 +1470,20 @@ func evaluateFreeLockAfterStop(store *DirStore, canon, targetID string, alreadyF
 		State:    finalSeries.State,
 		Series:   finalSeries,
 	}, NewError(CodeUncertainCleanup, fmt.Sprintf("series %q lock is free while state is %q; supervisor died abnormally and child cleanup cannot be verified", finalSeries.SeriesID, finalSeries.State), nil)
+}
+
+func isTransientControlDisconnect(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce *Error
+	if errors.As(err, &ce) {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, unix.ENOENT) ||
+		errors.Is(err, unix.ECONNREFUSED) ||
+		errors.Is(err, unix.EPIPE) ||
+		errors.Is(err, unix.ECONNRESET) ||
+		errors.Is(err, io.EOF)
 }

@@ -20,24 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const publishIntentName = "publish-intent.json"
-
-var provenTempPattern = regexp.MustCompile(`^\.(full|prev|manifest|intent)-[0-9a-f]{16}$`)
-
-type prunePairRef struct {
-	FullName    string `json:"full_name"`
-	PreviewName string `json:"preview_name"`
-}
-
-type publishIntent struct {
-	SeriesID    string         `json:"series_id"`
-	Seq         int64          `json:"seq"`
-	FullName    string         `json:"full_name"`
-	PreviewName string         `json:"preview_name"`
-	TmpFull     string         `json:"tmp_full"`
-	TmpPreview  string         `json:"tmp_preview"`
-	PrunePairs  []prunePairRef `json:"prune_pairs,omitempty"`
-}
+var provenTempPattern = regexp.MustCompile(`^\.(full|prev|manifest)-[0-9a-f]{16}$`)
 
 type DirStore struct {
 	OutDir   string
@@ -699,43 +682,6 @@ func validateSeriesManifest(m *SeriesManifest) error {
 	return nil
 }
 
-func validatePublishIntent(intent *publishIntent, latest *LatestManifest) error {
-	if intent == nil {
-		return NewError(CodeStorageError, "nil publish-intent.json", nil)
-	}
-	if !seriesIDPattern.MatchString(intent.SeriesID) || intent.Seq < 1 {
-		return NewError(CodeStorageError, "publish-intent.json failed identity validation", nil)
-	}
-	wantFull, wantPrev := canonicalFramePairNames(intent.SeriesID, intent.Seq)
-	if intent.FullName != wantFull || intent.PreviewName != wantPrev {
-		return NewError(CodeStorageError, "publish-intent.json filenames do not match declared (series_id, seq)", nil)
-	}
-	if intent.TmpFull != "" && !provenTempPattern.MatchString(intent.TmpFull) {
-		return NewError(CodeStorageError, "publish-intent.json has invalid tmp_full name", nil)
-	}
-	if intent.TmpPreview != "" && !provenTempPattern.MatchString(intent.TmpPreview) {
-		return NewError(CodeStorageError, "publish-intent.json has invalid tmp_preview name", nil)
-	}
-	for _, pr := range intent.PrunePairs {
-		mf := frameFilePattern.FindStringSubmatch(pr.FullName)
-		mp := frameFilePattern.FindStringSubmatch(pr.PreviewName)
-		if mf == nil || mp == nil || mf[3] != "full" || mp[3] != "preview" || mf[1] != mp[1] || mf[2] != mp[2] {
-			return NewError(CodeStorageError, fmt.Sprintf("publish-intent.json contains invalid prune pair (%q, %q)", pr.FullName, pr.PreviewName), nil)
-		}
-		prSeq, err := strconv.ParseInt(mf[2], 10, 64)
-		if err != nil || prSeq < 1 {
-			return NewError(CodeStorageError, "publish-intent.json prune pair has invalid seq", err)
-		}
-		if mf[1] == intent.SeriesID && prSeq == intent.Seq {
-			return NewError(CodeStorageError, "publish-intent.json prune pair targets intent frame itself", nil)
-		}
-		if latest != nil && mf[1] == latest.SeriesID && prSeq == latest.Seq {
-			return NewError(CodeStorageError, "publish-intent.json prune pair targets committed latest.json frame", nil)
-		}
-	}
-	return nil
-}
-
 func (s *DirStore) readOwnedJSONFromFD(dirFD int, name string, dst any) error {
 	const maxAttempts = 3
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -766,17 +712,28 @@ func (s *DirStore) readOwnedJSONFromFD(dirFD int, name string, dst any) error {
 			_ = f.Close()
 			return NewError(CodeStorageError, fmt.Sprintf("fstat %s", name), err)
 		}
-		if err := checkExactFileCustody(fSt, name); err != nil {
-			_ = f.Close()
-			return err
-		}
+		// Check for benign concurrent atomic rename replacement BEFORE Nlink==1 failure:
+		// a supervisor Renameat can replace name between Fstatat/Openat/Fstat, leaving
+		// the opened old inode with Nlink==0 or a different (Dev, Ino) than st.
 		if fSt.Dev != st.Dev || fSt.Ino != st.Ino {
 			_ = f.Close()
-			// Retry transient concurrent atomic rename by an active supervisor.
 			if attempt+1 < maxAttempts {
 				continue
 			}
 			return NewError(CodeUnsafePath, fmt.Sprintf("%s identity changed during open", name), nil)
+		}
+		if fSt.Mode&unix.S_IFMT == unix.S_IFREG && fSt.Uid == uint32(os.Getuid()) && fSt.Mode&0o7777 == 0o600 && fSt.Nlink == 0 {
+			var curSt unix.Stat_t
+			curErr := unix.Fstatat(dirFD, name, &curSt, unix.AT_SYMLINK_NOFOLLOW)
+			_ = f.Close()
+			if curErr == nil && (curSt.Dev != fSt.Dev || curSt.Ino != fSt.Ino) && attempt+1 < maxAttempts {
+				continue
+			}
+			return NewError(CodeUnsafePath, fmt.Sprintf("%s unlinked during read (Nlink=0)", name), nil)
+		}
+		if err := checkExactFileCustody(fSt, name); err != nil {
+			_ = f.Close()
+			return err
 		}
 		raw, err := io.ReadAll(io.LimitReader(f, MaxManifestJSONBytes+1))
 		_ = f.Close()
@@ -794,38 +751,16 @@ func (s *DirStore) readOwnedJSONFromFD(dirFD int, name string, dst any) error {
 	return NewError(CodeUnsafePath, fmt.Sprintf("%s identity changed during open", name), nil)
 }
 
-func (s *DirStore) writePublishIntent(intent publishIntent) error {
-	data, err := json.Marshal(intent)
-	if err != nil {
-		return NewError(CodeStorageError, "marshal publish-intent", err)
-	}
-	data = append(data, '\n')
-	if len(data) > MaxManifestJSONBytes {
-		return NewError(CodeStorageError, fmt.Sprintf("publish-intent exceeds maximum JSON size (%d bytes)", MaxManifestJSONBytes), nil)
-	}
-	tmpName, err := s.writeTempFile("intent", data)
-	if err != nil {
-		return err
-	}
-	if err := unix.Renameat(s.tmpFD, tmpName, s.tmpFD, publishIntentName); err != nil {
-		_, uErr := unlinkIfExists(s.tmpFD, tmpName)
-		return NewError(CodeStorageError, "renameat publish-intent", errors.Join(err, uErr))
-	}
-	if err := unix.Fsync(s.tmpFD); err != nil {
-		return NewError(CodeStorageError, "fsync .tmp after publish-intent", err)
-	}
-	return nil
-}
-
-// Reconcile recovers from interrupted publications under series.lock:
-//  1. Fails closed on ANY unreadable, unsafe, or inconsistent latest.json/series.json/publish-intent.json
-//     (NEVER destroys committed history on indeterminate or inconsistent metadata).
-//  2. Cleans ONLY proven staging temp files (dropping crashed Linkat Nlink==2 aliases back to 1)
-//     while preserving unrecognized files in .tmp/ and frames/.
-//  3. Resolves .tmp/publish-intent.json deterministically, fsyncing frames/ BEFORE clearing intent.
-//  4. Strictly verifies custody (0600, uid, Nlink==1) of all recognized frames/ and removes
-//     incomplete half-pairs not referenced by latest.json. New-policy pruning is deferred to
-//     PlanAndPublishFramePair so failed invocations never leave latest.json metadata stale.
+// Reconcile performs strictly non-destructive crash recovery under series.lock
+// (ordered atomic writes with zero app-level WAL):
+//  1. Fails closed on ANY unreadable, unsafe, or inconsistent latest.json/series.json
+//     (NEVER destroys committed history).
+//  2. Cleans ONLY proven .tmp/ staging files (dropping crashed Linkat Nlink==2 aliases back to 1)
+//     while preserving any unrecognized files in .tmp/ and frames/.
+//  3. Strictly verifies custody (0600, uid, Nlink==1) of all recognized frames/ and removes
+//     ONLY incomplete half-pairs not referenced by latest.json. Complete frame pairs are
+//     NEVER deleted during Reconcile; oldest excess pairs are pruned idempotently by
+//     PlanAndPublishFramePair upon publication.
 func (s *DirStore) Reconcile(_ RetentionConfig) error {
 	// 1. Load & strictly validate committed latest.json; fail closed on ANY non-ENOENT error!
 	latest, latestErr := s.ReadLatest()
@@ -847,19 +782,7 @@ func (s *DirStore) Reconcile(_ RetentionConfig) error {
 		return err
 	}
 
-	// 2. Load & strictly validate optional publish-intent.json BEFORE cleaning .tmp/.
-	var intent *publishIntent
-	var parsedIntent publishIntent
-	if iErr := s.readOwnedJSONFromFD(s.tmpFD, publishIntentName, &parsedIntent); iErr == nil {
-		if err := validatePublishIntent(&parsedIntent, latest); err != nil {
-			return err
-		}
-		intent = &parsedIntent
-	} else if !errors.Is(iErr, os.ErrNotExist) {
-		return iErr
-	}
-
-	// 3. Remove ONLY proven staging files in .tmp/ (drops crashed Linkat Nlink==2 back to 1).
+	// 2. Remove ONLY proven staging files in .tmp/ (drops crashed Linkat Nlink==2 back to 1).
 	tmpNames, err := readDirNamesFromFD(s.tmpFD)
 	if err != nil {
 		return NewError(CodeStorageError, "readdir .tmp", err)
@@ -884,61 +807,14 @@ func (s *DirStore) Reconcile(_ RetentionConfig) error {
 			tmpChanged = tmpChanged || removed
 		}
 	}
-
-	// 4. Resolve authoritative publish-intent.json if present, fsyncing frames/ BEFORE clearing intent.
-	if intent != nil {
-		if intent.TmpFull != "" {
-			if removed, uErr := unlinkIfExists(s.tmpFD, intent.TmpFull); uErr != nil {
-				return uErr
-			} else if removed {
-				tmpChanged = true
-			}
-		}
-		if intent.TmpPreview != "" {
-			if removed, uErr := unlinkIfExists(s.tmpFD, intent.TmpPreview); uErr != nil {
-				return uErr
-			} else if removed {
-				tmpChanged = true
-			}
-		}
-		intentCommitted := latest != nil && latest.SeriesID == intent.SeriesID && latest.Seq == intent.Seq
-		if intentCommitted {
-			// Crash occurred AFTER latest.json committed -> finish interrupted pruning!
-			for _, pr := range intent.PrunePairs {
-				if _, uErr := unlinkIfExists(s.framesFD, pr.FullName); uErr != nil {
-					return uErr
-				}
-				if _, uErr := unlinkIfExists(s.framesFD, pr.PreviewName); uErr != nil {
-					return uErr
-				}
-			}
-		} else {
-			// Crash occurred BEFORE latest.json committed -> remove uncommitted intent pair only!
-			if _, uErr := unlinkIfExists(s.framesFD, intent.FullName); uErr != nil {
-				return uErr
-			}
-			if _, uErr := unlinkIfExists(s.framesFD, intent.PreviewName); uErr != nil {
-				return uErr
-			}
-		}
-		// Persist frames/ directory state durably BEFORE clearing publish-intent.json
-		// (even if unlinks were already complete from a prior interrupted sync).
-		if err := unix.Fsync(s.framesFD); err != nil {
-			return NewError(CodeStorageError, "fsync frames before clearing publish-intent", err)
-		}
-		if _, uErr := unlinkIfExists(s.tmpFD, publishIntentName); uErr != nil {
-			return uErr
-		}
-		tmpChanged = true
-	}
 	if tmpChanged {
 		if err := unix.Fsync(s.tmpFD); err != nil {
 			return NewError(CodeStorageError, "fsync .tmp during reconcile", err)
 		}
 	}
 
-	// 5. Strict custody scan of frames/ (now all crashed Linkat aliases are dropped to Nlink==1)
-	// and removal of incomplete half-pairs not referenced by latest.json.
+	// 3. Strict custody scan of frames/ (now all crashed Linkat aliases are dropped to Nlink==1)
+	// and removal of ONLY incomplete half-pairs not referenced by latest.json.
 	pairs, err := s.scanFramePairsStrict()
 	if err != nil {
 		return err
@@ -1075,7 +951,7 @@ func randomTempName(prefix string) (string, error) {
 	return fmt.Sprintf(".%s-%s", prefix, hex.EncodeToString(buf[:])), nil
 }
 
-func (s *DirStore) writeTempFile(prefix string, data []byte) (string, error) {
+func (s *DirStore) writeTempFile(prefix string, data []byte) (resName string, retErr error) {
 	name, err := randomTempName(prefix)
 	if err != nil {
 		return "", NewError(CodeStorageError, "generate temp filename", err)
@@ -1088,7 +964,9 @@ func (s *DirStore) writeTempFile(prefix string, data []byte) (string, error) {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_, _ = unlinkIfExists(s.tmpFD, name)
+			if _, uErr := unlinkIfExists(s.tmpFD, name); uErr != nil {
+				retErr = errors.Join(retErr, uErr)
+			}
 		}
 	}()
 	if err := unix.Fchmod(fd, 0o600); err != nil {
@@ -1123,32 +1001,48 @@ func checkOptionalExistingManifestLeaf(outFD int, name string) error {
 }
 
 func (s *DirStore) WriteAtomicJSON(name string, v any) error {
+	_, err := s.writeAtomicJSONCommit(name, v, time.Time{})
+	return err
+}
+
+// writeAtomicJSONCommit stages v in .tmp/, revalidates any non-zero deadline
+// strictly BEFORE Renameat, tracks successful Renameat independently of the
+// subsequent outFD fsync, and propagates cleanup errors.
+func (s *DirStore) writeAtomicJSONCommit(name string, v any, deadline time.Time) (renamed bool, err error) {
 	if !s.locked {
-		return NewError(CodeStorageError, "WriteAtomicJSON requires series.lock", nil)
+		return false, NewError(CodeStorageError, "WriteAtomicJSON requires series.lock", nil)
 	}
 	if err := checkOptionalExistingManifestLeaf(s.outFD, name); err != nil {
-		return err
+		return false, err
 	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return NewError(CodeStorageError, fmt.Sprintf("marshal %s", name), err)
+		return false, NewError(CodeStorageError, fmt.Sprintf("marshal %s", name), err)
 	}
 	data = append(data, '\n')
 	if len(data) > MaxManifestJSONBytes {
-		return NewError(CodeStorageError, fmt.Sprintf("%s exceeds maximum JSON size (%d bytes)", name, MaxManifestJSONBytes), nil)
+		return false, NewError(CodeStorageError, fmt.Sprintf("%s exceeds maximum JSON size (%d bytes)", name, MaxManifestJSONBytes), nil)
 	}
 	tmpName, err := s.writeTempFile("manifest", data)
 	if err != nil {
-		return err
+		return false, err
+	}
+	// Recheck absolute deadline strictly BEFORE atomic Renameat visibility point.
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		if _, uErr := unlinkIfExists(s.tmpFD, tmpName); uErr != nil {
+			return false, NewError(CodeStorageError, fmt.Sprintf("cleanup expired temp %s", name), uErr)
+		}
+		return false, NewError(CodeCaptureTimeout, fmt.Sprintf("series duration expired before %s rename", name), nil)
 	}
 	if err := unix.Renameat(s.tmpFD, tmpName, s.outFD, name); err != nil {
 		_, uErr := unlinkIfExists(s.tmpFD, tmpName)
-		return NewError(CodeStorageError, fmt.Sprintf("renameat %s", name), errors.Join(err, uErr))
+		return false, NewError(CodeStorageError, fmt.Sprintf("renameat %s", name), errors.Join(err, uErr))
 	}
+	// Visible replacement succeeded; track renamed=true even if outFD fsync fails.
 	if err := unix.Fsync(s.outFD); err != nil {
-		return NewError(CodeStorageError, fmt.Sprintf("fsync out dir after %s", name), err)
+		return true, NewError(CodeStorageError, fmt.Sprintf("fsync out dir after %s", name), err)
 	}
-	return nil
+	return true, nil
 }
 
 func (s *DirStore) ReadLatest() (*LatestManifest, error) {
@@ -1224,40 +1118,17 @@ func (s *DirStore) PlanAndPublishFramePair(
 		return out, NewError(CodeStorageError, "stage preview temp file", errors.Join(err, uErr))
 	}
 
-	pruneRefs := make([]prunePairRef, 0, len(plan.toDelete))
-	for _, del := range plan.toDelete {
-		pruneRefs = append(pruneRefs, prunePairRef{FullName: del.fullName, PreviewName: del.previewName})
-	}
-	if err := s.writePublishIntent(publishIntent{
-		SeriesID:    seriesID,
-		Seq:         seq,
-		FullName:    fullName,
-		PreviewName: previewName,
-		TmpFull:     tmpFull,
-		TmpPreview:  tmpPreview,
-		PrunePairs:  pruneRefs,
-	}); err != nil {
-		_, u1 := unlinkIfExists(s.tmpFD, tmpFull)
-		_, u2 := unlinkIfExists(s.tmpFD, tmpPreview)
-		return out, NewError(CodeStorageError, "write publish-intent", errors.Join(err, u1, u2))
-	}
-
 	// Exclusive publication into frames/ via Linkat (atomically fails EEXIST, never overwrites).
 	if err := unix.Linkat(s.tmpFD, tmpFull, s.framesFD, fullName, 0); err != nil {
 		_, u1 := unlinkIfExists(s.tmpFD, tmpFull)
 		_, u2 := unlinkIfExists(s.tmpFD, tmpPreview)
-		_, u3 := unlinkIfExists(s.tmpFD, publishIntentName)
-		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", fullName), errors.Join(err, u1, u2, u3))
+		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", fullName), errors.Join(err, u1, u2))
 	}
 	if err := unix.Linkat(s.tmpFD, tmpPreview, s.framesFD, previewName, 0); err != nil {
 		_, uf := unlinkIfExists(s.framesFD, fullName)
 		_, u1 := unlinkIfExists(s.tmpFD, tmpFull)
 		_, u2 := unlinkIfExists(s.tmpFD, tmpPreview)
-		var ui error
-		if uf == nil {
-			_, ui = unlinkIfExists(s.tmpFD, publishIntentName)
-		}
-		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", previewName), errors.Join(err, uf, u1, u2, ui))
+		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", previewName), errors.Join(err, uf, u1, u2))
 	}
 	if _, err := unlinkIfExists(s.tmpFD, tmpFull); err != nil {
 		return out, err
@@ -1279,17 +1150,20 @@ func (s *DirStore) PlanAndPublishFramePair(
 		return out, NewError(CodeStorageError, "fsync frames dir", err)
 	}
 
-	// Revalidate deadline strictly BEFORE visible commitment (latest.json).
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	rollbackExpiredPair := func() error {
 		_, uf := unlinkIfExists(s.framesFD, fullName)
 		_, up := unlinkIfExists(s.framesFD, previewName)
 		fsErr := unix.Fsync(s.framesFD)
-		var ui, tsErr error
-		if uf == nil && up == nil && fsErr == nil {
-			_, ui = unlinkIfExists(s.tmpFD, publishIntentName)
-			tsErr = unix.Fsync(s.tmpFD)
+		if rbErr := errors.Join(uf, up, fsErr); rbErr != nil {
+			// Prioritize storage failure over ordinary expiry so supervisor never exits 0.
+			return NewError(CodeStorageError, "rollback after deadline expiry failed", rbErr)
 		}
-		return out, NewError(CodeCaptureTimeout, "series duration expired before latest.json commit", errors.Join(uf, up, fsErr, ui, tsErr))
+		return NewError(CodeCaptureTimeout, "series duration expired before latest.json commit", nil)
+	}
+
+	// Revalidate deadline strictly BEFORE staging & renaming latest.json.
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return out, rollbackExpiredPair()
 	}
 
 	meta.Schema = SchemaLatest
@@ -1305,15 +1179,23 @@ func (s *DirStore) PlanAndPublishFramePair(
 	meta.RetainedBytes = plan.retainedBytes
 	meta.RetentionWarning = plan.warning
 
-	// Publish latest.json LAST after frame pair is durable on disk.
-	if err := s.WriteAtomicJSON("latest.json", meta); err != nil {
-		return out, err
+	// Publish latest.json LAST after frame pair is durable on disk; writeAtomicJSONCommit
+	// rechecks deadline strictly before Renameat and reports renamed=true immediately on
+	// successful Renameat even if outFD fsync subsequently fails.
+	renamed, commitErr := s.writeAtomicJSONCommit("latest.json", meta, deadline)
+	if renamed {
+		out.Committed = true
+		out.Latest = meta
+		out.Warning = plan.warning
 	}
-	out.Committed = true
-	out.Latest = meta
-	out.Warning = plan.warning
+	if commitErr != nil {
+		if !renamed && ErrorCodeOf(commitErr) == CodeCaptureTimeout {
+			return out, rollbackExpiredPair()
+		}
+		return out, commitErr
+	}
 
-	// Prune oldest excess pairs after latest.json commits, accounting only for completed deletions.
+	// Idempotently prune oldest excess pairs after latest.json commits, accounting only for completed deletions.
 	if len(plan.toDelete) > 0 {
 		for _, del := range plan.toDelete {
 			r1, uErr := unlinkIfExists(s.framesFD, del.fullName)
@@ -1331,14 +1213,6 @@ func (s *DirStore) PlanAndPublishFramePair(
 		if err := unix.Fsync(s.framesFD); err != nil {
 			return out, NewError(CodeStorageError, "fsync frames dir after prune", err)
 		}
-	}
-
-	// Clear publish-intent.json ONLY after latest.json AND pruning are durable.
-	if _, err := unlinkIfExists(s.tmpFD, publishIntentName); err != nil {
-		return out, err
-	}
-	if err := unix.Fsync(s.tmpFD); err != nil {
-		return out, NewError(CodeStorageError, "fsync .tmp after publish-intent cleanup", err)
 	}
 	return out, nil
 }

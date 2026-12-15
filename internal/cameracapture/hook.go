@@ -86,16 +86,26 @@ func NewHookWorker(lifeCtx context.Context, cfg HookConfig, deadline time.Time, 
 
 // Enqueue submits ev to the single pending slot. If a prior pending event has
 // not yet started, it is replaced (coalesce-to-latest) and hook_overruns is
-// incremented. Returns false if the worker has been closed or has no hook path.
+// incremented via onStats. Returns false if the worker has been closed or has no hook path.
 func (w *HookWorker) Enqueue(ev FrameEvent) bool {
-	if w == nil || w.cfg.Path == "" {
-		return false
+	enqueued, overrun := w.EnqueueAndReport(ev)
+	if overrun && w.onStats != nil {
+		w.onStats(0, 0, 1)
 	}
-	overrun := false
+	return enqueued
+}
+
+// EnqueueAndReport submits ev without invoking onStats synchronously, allowing
+// callers holding a lifecycle mutex (pubMu) to account for overruns under that
+// lock while worker goroutine callbacks acquire the same lock in strict order.
+func (w *HookWorker) EnqueueAndReport(ev FrameEvent) (enqueued bool, overrun bool) {
+	if w == nil || w.cfg.Path == "" {
+		return false, false
+	}
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return false
+		return false, false
 	}
 	if w.pending != nil {
 		overrun = true
@@ -104,14 +114,11 @@ func (w *HookWorker) Enqueue(ev FrameEvent) bool {
 	w.pending = &cp
 	w.mu.Unlock()
 
-	if overrun && w.onStats != nil {
-		w.onStats(0, 0, 1)
-	}
 	select {
 	case w.notify <- struct{}{}:
 	default:
 	}
-	return true
+	return true, overrun
 }
 
 // StopAccepting immediately prevents new event admission and drops any

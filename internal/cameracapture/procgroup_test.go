@@ -278,4 +278,19 @@ wait
 			waitPIDDead(t, gpid, 2*time.Second)
 		}
 	}
+
+	// 4. Repeated EINTR on keventRetryDeadline MUST recompute remaining time and return
+	// strictly when deadline expires (never restarting the full relative timeout).
+	calls := 0
+	keventFn = func(kq int, changes, evs []unix.Kevent_t, ts *unix.Timespec) (int, error) {
+		calls++
+		time.Sleep(15 * time.Millisecond)
+		return 0, unix.EINTR
+	}
+	startEINTR := time.Now()
+	n, err := keventRetryDeadline(0, nil, make([]unix.Kevent_t, 1), startEINTR.Add(60*time.Millisecond))
+	elapsedEINTR := time.Since(startEINTR)
+	if err != nil || n != 0 || calls < 2 || elapsedEINTR > 250*time.Millisecond {
+		t.Fatalf("keventRetryDeadline EINTR failed: n=%d err=%v calls=%d elapsed=%s", n, err, calls, elapsedEINTR)
+	}
 }

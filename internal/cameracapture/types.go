@@ -42,7 +42,7 @@ const (
 	MaxJPEGStreamBytes   = 32 << 20 // 32 MiB stdout cap for FFmpeg pipe:1
 	MaxFFmpegStderr      = 256 << 10
 	MaxHookOutputBytes   = 64 << 10
-	MaxManifestJSONBytes = 4 << 20 // 4 MiB shared read/write cap for manifests and publish-intent
+	MaxManifestJSONBytes = 4 << 20 // 4 MiB shared read/write cap for manifests
 	MaxImageDimension    = 8192
 	MaxImagePixels     = 32_000_000 // exact 32 MP ceiling per SPEC-008
 	MaxWarmupFrames    = 300

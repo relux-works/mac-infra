@@ -238,6 +238,17 @@ Input #0, avfoundation, from 'Alex's Bench Camera  Pro:none':
 	if _, err := VerifyOpenedDevice(contradictoryInput, sel, "1920x1080", "nv12"); err == nil || ErrorCodeOf(err) != CodeFormatMismatch {
 		t.Fatalf("contradictory Input #0 stream records got %v, want format_mismatch", err)
 	}
+
+	// Split partial records (one with only nv12, another with only 1920x1080) MUST NOT be
+	// stitched together to satisfy both --pixel-format and --size.
+	splitPartialInput := `[AVFoundation indev @ 0x1] 'Alex's Bench Camera  Pro' opened
+Input #0, avfoundation, from 'Alex's Bench Camera  Pro:none':
+  Stream #0:0: Video: rawvideo, nv12, 30 fps
+  Stream #0:0: Video: rawvideo, 1920x1080, 30 fps
+`
+	if _, err := VerifyOpenedDevice(splitPartialInput, sel, "1920x1080", "nv12"); err == nil || ErrorCodeOf(err) != CodeFormatMismatch {
+		t.Fatalf("split partial Input #0 stream records got %v, want format_mismatch", err)
+	}
 }
 
 func TestSelectCameraExactRefusesSubstringSwap(t *testing.T) {

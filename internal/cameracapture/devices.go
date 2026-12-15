@@ -347,22 +347,24 @@ type OpenedDeviceInfo struct {
 	InputHeight int
 }
 
+type inputStreamRecord struct {
+	pixFmt string
+	width  int
+	height int
+}
+
 // avfCaptureDiagScanner scans FFmpeg -loglevel debug stderr incrementally
 // line-by-line so identity and input-stream diagnostics are NEVER truncated.
 type avfCaptureDiagScanner struct {
-	tccDenied       bool
-	openedVideos    []string
-	openedAudios    []string
-	inInputSection  bool
-	inputPixFmt     string
-	inputPixFmtDiff bool
-	inputWidth      int
-	inputHeight     int
-	inputSizeDiff   bool
-	sizeRejected    bool
-	pixFmtRejected  bool
-	pixFmtOverride  bool
-	configFallback  bool
+	tccDenied      bool
+	openedVideos   []string
+	openedAudios   []string
+	inInputSection bool
+	inputRecords   []inputStreamRecord
+	sizeRejected   bool
+	pixFmtRejected bool
+	pixFmtOverride bool
+	configFallback bool
 }
 
 func (d *avfCaptureDiagScanner) feedLine(line string) {
@@ -388,21 +390,11 @@ func (d *avfCaptureDiagScanner) feedLine(line string) {
 	}
 	if d.inInputSection && strings.Contains(line, "Stream #0:0") && strings.Contains(line, "Video:") {
 		pixFmt, w, h := parseStreamVideoFields(line)
-		if pixFmt != "" {
-			if d.inputPixFmt == "" {
-				d.inputPixFmt = pixFmt
-			} else if d.inputPixFmt != pixFmt {
-				d.inputPixFmtDiff = true
-			}
-		}
-		if w > 0 && h > 0 {
-			if d.inputWidth == 0 {
-				d.inputWidth = w
-				d.inputHeight = h
-			} else if d.inputWidth != w || d.inputHeight != h {
-				d.inputSizeDiff = true
-			}
-		}
+		d.inputRecords = append(d.inputRecords, inputStreamRecord{
+			pixFmt: pixFmt,
+			width:  w,
+			height: h,
+		})
 	}
 	if strings.Contains(line, "Selected video size") && strings.Contains(line, "is not supported") {
 		d.sizeRejected = true
@@ -439,9 +431,27 @@ func (d *avfCaptureDiagScanner) verify(selected CameraDevice, requestedSize, req
 		}
 	}
 	info.OpenedName = d.openedVideos[0]
-	info.PixelFormat = d.inputPixFmt
-	info.InputWidth = d.inputWidth
-	info.InputHeight = d.inputHeight
+
+	// Require all Input #0 Stream #0:0 video records to agree as one consistent
+	// record (never stitching pixFmt from one record with dimensions from another).
+	var rec inputStreamRecord
+	hasRec := false
+	inconsistentRec := false
+	for _, r := range d.inputRecords {
+		if !hasRec {
+			rec = r
+			hasRec = true
+			continue
+		}
+		if r != rec {
+			inconsistentRec = true
+		}
+	}
+	if hasRec {
+		info.PixelFormat = rec.pixFmt
+		info.InputWidth = rec.width
+		info.InputHeight = rec.height
+	}
 
 	if requestedSize != "" {
 		if d.sizeRejected {
@@ -450,12 +460,12 @@ func (d *avfCaptureDiagScanner) verify(selected CameraDevice, requestedSize, req
 		if d.configFallback {
 			return info, NewError(CodeFormatMismatch, fmt.Sprintf("camera rejected requested configuration (--size %s)", requestedSize), nil)
 		}
-		if d.inputSizeDiff {
-			return info, NewError(CodeFormatMismatch, "contradictory Input #0 video dimensions in FFmpeg diagnostics", nil)
+		if inconsistentRec {
+			return info, NewError(CodeFormatMismatch, "contradictory Input #0 video stream records in FFmpeg diagnostics", nil)
 		}
 		reqW, reqH, err := ParseSize(requestedSize)
 		if err == nil {
-			if info.InputWidth <= 0 || info.InputHeight <= 0 {
+			if !hasRec || info.InputWidth <= 0 || info.InputHeight <= 0 {
 				return info, NewError(CodeFormatMismatch, fmt.Sprintf("missing Input #0 video dimensions for requested --size %s", requestedSize), nil)
 			}
 			if info.InputWidth != reqW || info.InputHeight != reqH {
@@ -470,10 +480,10 @@ func (d *avfCaptureDiagScanner) verify(selected CameraDevice, requestedSize, req
 		if d.pixFmtOverride {
 			return info, NewError(CodeFormatMismatch, fmt.Sprintf("camera overrode requested --pixel-format %s", requestedPixFmt), nil)
 		}
-		if d.inputPixFmtDiff {
-			return info, NewError(CodeFormatMismatch, "contradictory Input #0 pixel formats in FFmpeg diagnostics", nil)
+		if inconsistentRec {
+			return info, NewError(CodeFormatMismatch, "contradictory Input #0 video stream records in FFmpeg diagnostics", nil)
 		}
-		if info.PixelFormat != requestedPixFmt {
+		if !hasRec || info.PixelFormat != requestedPixFmt {
 			return info, NewError(CodeFormatMismatch, fmt.Sprintf("negotiated input pixel format %q != requested --pixel-format %q", info.PixelFormat, requestedPixFmt), nil)
 		}
 	}

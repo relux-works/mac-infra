@@ -269,7 +269,7 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 		Filter: unix.EVFILT_READ,
 		Flags:  unix.EV_ADD | unix.EV_CLEAR,
 	}}
-	if _, err := keventRetry(kq, wakeReg, nil, nil); err != nil {
+	if _, err := keventRetryDeadline(kq, wakeReg, nil, time.Time{}); err != nil {
 		cleanupKqueue()
 		terminateGroupBeforeReap(pgid, spec.GraceDelay, nil)
 		return finalizeAndReap(true, false, err)
@@ -282,7 +282,7 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 		Flags:  unix.EV_ADD | unix.EV_ONESHOT,
 		Fflags: unix.NOTE_EXIT,
 	}}
-	if _, err := keventRetry(kq, procReg, nil, nil); err != nil {
+	if _, err := keventRetryDeadline(kq, procReg, nil, time.Time{}); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			// Leader exited into zombie state before registration (still unreaped).
 			leaderExited = true
@@ -303,7 +303,7 @@ func RunProcessGroup(ctx context.Context, spec ProcSpec) (ProcResult, error) {
 				timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 				break
 			}
-			n, err := keventRetry(kq, nil, events, nil)
+			n, err := keventRetryDeadline(kq, nil, events, time.Time{})
 			if err != nil {
 				cleanupKqueue()
 				terminateGroupBeforeReap(pgid, spec.GraceDelay, nil)
@@ -366,20 +366,18 @@ func waitProcExitWithGrace(kq int, pgid int, grace time.Duration) {
 	deadline := time.Now().Add(grace)
 	events := make([]unix.Kevent_t, 4)
 	for {
-		rem := time.Until(deadline)
-		if rem <= 0 {
+		if !time.Now().Before(deadline) {
 			return
 		}
-		ts := unix.NsecToTimespec(rem.Nanoseconds())
-		n, err := keventRetry(kq, nil, events, &ts)
+		n, err := keventRetryDeadline(kq, nil, events, deadline)
 		if err != nil || n == 0 {
 			return
 		}
 		for _, ev := range events[:n] {
-			if ev.Filter == unix.EVFILT_PROC && int(ev.Ident) == pgid {
+			if ev.Flags&unix.EV_ERROR != 0 {
 				return
 			}
-			if ev.Flags&unix.EV_ERROR != 0 {
+			if ev.Filter == unix.EVFILT_PROC && int(ev.Ident) == pgid {
 				return
 			}
 		}
@@ -397,9 +395,20 @@ func terminateGroupBeforeReap(pgid int, grace time.Duration, _ error) {
 	_ = procKillFn(-pgid, syscall.SIGKILL)
 }
 
-func keventRetry(kq int, changes, events []unix.Kevent_t, timeout *unix.Timespec) (int, error) {
+// keventRetryDeadline retries kevent on EINTR while recomputing the remaining
+// budget against deadline on every retry so repeated EINTR never extends wait time.
+func keventRetryDeadline(kq int, changes, events []unix.Kevent_t, deadline time.Time) (int, error) {
 	for {
-		n, err := keventFn(kq, changes, events, timeout)
+		var tsPtr *unix.Timespec
+		if !deadline.IsZero() {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return 0, nil
+			}
+			ts := unix.NsecToTimespec(rem.Nanoseconds())
+			tsPtr = &ts
+		}
+		n, err := keventFn(kq, changes, events, tsPtr)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}

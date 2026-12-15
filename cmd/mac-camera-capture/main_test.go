@@ -136,9 +136,17 @@ exit 1
 	if code := run([]string{"devices", "--json", "--ffmpeg", fake}, failingWriter{}, &errBuf); code != 1 {
 		t.Fatalf("stdout write failure exit=%d, want 1", code)
 	}
-	// Failing stdout on help MUST return exit 1.
+	// Failing stdout on help and zero-arg usage MUST return exit 1.
 	if code := run([]string{"help"}, failingWriter{}, &errBuf); code != 1 {
 		t.Fatalf("help write failure exit=%d, want 1", code)
+	}
+	if code := run(nil, failingWriter{}, &errBuf); code != 1 {
+		t.Fatalf("zero-arg usage write failure exit=%d, want 1", code)
+	}
+	// Standalone `--json` unknown command MUST emit JSON invalid_args and exit 2.
+	errBuf.Reset()
+	if code := run([]string{"--json"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) {
+		t.Fatalf("standalone --json: code=%d err=%q", code, errBuf.String())
 	}
 	// `series --json` without subcommand MUST emit JSON invalid_args and exit 2.
 	errBuf.Reset()

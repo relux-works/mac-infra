@@ -69,7 +69,9 @@ func parseFlags(fs *flag.FlagSet, args []string, stderr io.Writer) int {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		_ = printUsage(stdout)
+		if err := printUsage(stdout); err != nil {
+			return 1
+		}
 		return 2
 	}
 	switch args[0] {
@@ -92,7 +94,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	default:
-		asJSON := wantsJSON(args[1:])
+		asJSON := wantsJSON(args)
 		code := writeError(stderr, asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, fmt.Sprintf("unknown command %q", args[0]), nil))
 		if !asJSON {
 			if err := printUsage(stderr); err != nil {

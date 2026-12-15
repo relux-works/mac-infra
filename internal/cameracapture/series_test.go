@@ -910,6 +910,42 @@ func TestSeriesGoldenWireJSONFields(t *testing.T) {
 	if !stopAck.OK || stopAck.State != StateStopping || stopAck.LastSeq != 7 {
 		t.Fatalf("stop ACK missing serialized last_seq=7: %+v", stopAck)
 	}
+
+	// Verify isTransientControlDisconnect does NOT mask SetDeadline/storage errors
+	// while still recognizing ENOENT/ECONNREFUSED socket shutdown transitions.
+	if isTransientControlDisconnect(NewError(CodeStorageError, "set control socket deadline", os.ErrInvalid)) {
+		t.Fatal("isTransientControlDisconnect must NOT suppress CodeStorageError")
+	}
+	if isTransientControlDisconnect(NewError(CodeStopTimeout, "timed out", nil)) {
+		t.Fatal("isTransientControlDisconnect must NOT suppress CodeStopTimeout")
+	}
+	if !isTransientControlDisconnect(os.ErrNotExist) || !isTransientControlDisconnect(unix.ECONNREFUSED) {
+		t.Fatal("isTransientControlDisconnect must allow ENOENT and ECONNREFUSED")
+	}
+
+	// Verify recordHookStats serializes fatal manifest write failure under pubMu
+	// and transitions to stopping/StateError cleanly.
+	sup2 := &supervisor{
+		store:      st,
+		seriesID:   m.SeriesID,
+		lifeCtx:    lctx,
+		lifeCancel: lcancel,
+		hookWorker: NewHookWorker(lctx, HookConfig{}, time.Now().Add(time.Minute), nil),
+		manifest: SeriesManifest{
+			Schema:   SchemaSeries,
+			SeriesID: m.SeriesID,
+			State:    StateRunning,
+		},
+	}
+	// Plant a symlink at series.json so commitManifest fails with CodeUnsafePath.
+	_ = os.Remove(filepath.Join(st.OutDir, "series.json"))
+	if err := os.Symlink("/private/tmp/other", filepath.Join(st.OutDir, "series.json")); err != nil {
+		t.Fatal(err)
+	}
+	sup2.recordHookStats(1, 0, 0)
+	if !sup2.isStopping() || !sup2.hasFatalErr() {
+		t.Fatalf("recordHookStats manifest error did not serialize into stopping/fatalErr: stopping=%t fatal=%t", sup2.isStopping(), sup2.hasFatalErr())
+	}
 }
 
 func TestRefuseUnboundedOrInvalidDurationAndInterval(t *testing.T) {

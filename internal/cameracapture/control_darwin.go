@@ -181,12 +181,14 @@ func (s *ControlServer) Close() error {
 		return nil
 	}
 	s.closeOnce.Do(func() {
+		var lnErr error
 		if s.listener != nil {
-			_ = s.listener.Close()
+			lnErr = s.listener.Close()
 		}
 		s.acceptWG.Wait()
 		s.connWG.Wait()
-		s.closeErr = unlinkSocketChecked(s.outFD, s.sockDev, s.sockIno)
+		unlinkErr := unlinkSocketChecked(s.outFD, s.sockDev, s.sockIno)
+		s.closeErr = errors.Join(lnErr, unlinkErr)
 	})
 	return s.closeErr
 }
@@ -307,6 +309,10 @@ func DialControl(outFD int, canonOutDir string, req ControlRequest, deadline tim
 		return nil
 	})
 	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return resp, NewError(CodeStopTimeout, "control socket dial timed out", err)
+		}
 		return resp, err
 	}
 	defer conn.Close()
@@ -323,10 +329,18 @@ func DialControl(outFD int, canonOutDir string, req ControlRequest, deadline tim
 	}
 	raw = append(raw, '\n')
 	if _, err := conn.Write(raw); err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return resp, NewError(CodeStopTimeout, "control socket write timed out", err)
+		}
 		return resp, err
 	}
 	line, err := readBoundedLine(conn, MaxControlLineSize)
 	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return resp, NewError(CodeStopTimeout, "control socket read timed out", err)
+		}
 		return resp, err
 	}
 	if err := json.Unmarshal(line, &resp); err != nil {

@@ -4,11 +4,13 @@ package cameracapture
 
 import (
 	"encoding/json"
+	"errors"
 	"image/color"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -262,25 +264,14 @@ func TestReconcileOrphansAndHalfPairsUnderLock(t *testing.T) {
 	if err := os.WriteFile(halfFull, jpg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// (c) uncommitted complete pair seq=3 with durable publish-intent.json (crashed before latest.json)
-	uncommFullName := sid + "-000003-full.jpg"
-	uncommPrevName := sid + "-000003-preview.jpg"
-	uncommFull := filepath.Join(store.OutDir, "frames", uncommFullName)
-	uncommPrev := filepath.Join(store.OutDir, "frames", uncommPrevName)
-	if err := os.WriteFile(uncommFull, jpg, 0o600); err != nil {
+	// (c) complete pair seq=3 on disk: Option B Reconcile is strictly non-destructive on
+	// complete pairs (so committed history is NEVER destroyed by recovery heuristics).
+	compFull := filepath.Join(store.OutDir, "frames", sid+"-000003-full.jpg")
+	compPrev := filepath.Join(store.OutDir, "frames", sid+"-000003-preview.jpg")
+	if err := os.WriteFile(compFull, jpg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(uncommPrev, jpg, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	intentBytes, _ := json.Marshal(publishIntent{
-		SeriesID:    sid,
-		Seq:         3,
-		FullName:    uncommFullName,
-		PreviewName: uncommPrevName,
-	})
-	intentPath := filepath.Join(store.OutDir, ".tmp", publishIntentName)
-	if err := os.WriteFile(intentPath, intentBytes, 0o600); err != nil {
+	if err := os.WriteFile(compPrev, jpg, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// (d) unrecognized files in BOTH frames/ and .tmp/ that MUST be preserved untouched
@@ -296,15 +287,26 @@ func TestReconcileOrphansAndHalfPairsUnderLock(t *testing.T) {
 	if err := store.Reconcile(ret); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	for _, gone := range []string{tmpAlias, halfFull, uncommFull, uncommPrev, intentPath} {
+	for _, gone := range []string{tmpAlias, halfFull} {
 		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
-			t.Fatalf("expected reconciled artifact removed: %s", gone)
+			t.Fatalf("expected reconciled staging/half-pair removed: %s", gone)
 		}
 	}
-	for _, kept := range []string{pub.Latest.FullPath, pub.Latest.PreviewPath, unrecFrame, unrecTmp} {
+	for _, kept := range []string{pub.Latest.FullPath, pub.Latest.PreviewPath, compFull, compPrev, unrecFrame, unrecTmp} {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Fatalf("expected artifact kept: %s (%v)", kept, err)
 		}
+	}
+}
+
+func requireTypedCode(t *testing.T, err error, wantCode Code, wantExit int) {
+	t.Helper()
+	var ce *Error
+	if err == nil || !errors.As(err, &ce) {
+		t.Fatalf("expected concrete *Error(%s), got %T (%v)", wantCode, err, err)
+	}
+	if ce.Code != wantCode || ce.ExitCode() != wantExit {
+		t.Fatalf("got code=%s exit=%d (%v), want %s/%d", ce.Code, ce.ExitCode(), err, wantCode, wantExit)
 	}
 }
 
@@ -336,13 +338,11 @@ func TestReconcilePreservesFramesOnCorruptLatestJSON(t *testing.T) {
 		t.Fatalf("ErrorCodeOf(nil) = %q, want empty", got)
 	}
 
-	// 1. Corrupt JSON latest.json -> Reconcile MUST fail closed with storage_error/1 and preserve frames!
+	// 1. Corrupt JSON latest.json -> Reconcile MUST fail closed with concrete *Error storage_error/1 and preserve frames!
 	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), []byte("{not-valid-json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
-		t.Fatalf("corrupt latest.json got %v, want storage_error/1", err)
-	}
+	requireTypedCode(t, store.Reconcile(ret), CodeStorageError, 1)
 	for _, kept := range []string{p1.Latest.FullPath, p1.Latest.PreviewPath, p2.Latest.FullPath, p2.Latest.PreviewPath} {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Fatalf("corrupt latest.json recovery destroyed committed frame %s: %v", kept, err)
@@ -353,15 +353,12 @@ func TestReconcilePreservesFramesOnCorruptLatestJSON(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), []byte(`{"schema":"wrong","series_id":"","seq":0}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
-		t.Fatalf("invalid-schema latest.json got %v, want storage_error/1", err)
-	}
+	requireTypedCode(t, store.Reconcile(ret), CodeStorageError, 1)
 	if _, err := os.Lstat(p2.Latest.FullPath); err != nil {
 		t.Fatalf("invalid-schema latest.json destroyed committed frame: %v", err)
 	}
 
-	// 3. Inconsistent latest.json (seq=1 pointing at seq=2's paths) + publish-intent for seq=2:
-	// MUST fail closed and NEVER roll back committed seq=2!
+	// 3. Inconsistent latest.json (seq=1 pointing at seq=2's paths) -> MUST fail closed and NEVER delete frames!
 	inconsistentLatest := p1.Latest
 	inconsistentLatest.FullPath = p2.Latest.FullPath
 	inconsistentLatest.PreviewPath = p2.Latest.PreviewPath
@@ -369,54 +366,19 @@ func TestReconcilePreservesFramesOnCorruptLatestJSON(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), badLatBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	intent2Bytes, _ := json.Marshal(publishIntent{
-		SeriesID:    sid,
-		Seq:         2,
-		FullName:    filepath.Base(p2.Latest.FullPath),
-		PreviewName: filepath.Base(p2.Latest.PreviewPath),
-	})
-	intentPath := filepath.Join(store.OutDir, ".tmp", publishIntentName)
-	if err := os.WriteFile(intentPath, intent2Bytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
-		t.Fatalf("inconsistent latest.json paths got %v, want storage_error/1", err)
-	}
-	for _, kept := range []string{p1.Latest.FullPath, p2.Latest.FullPath, intentPath} {
+	requireTypedCode(t, store.Reconcile(ret), CodeStorageError, 1)
+	for _, kept := range []string{p1.Latest.FullPath, p2.Latest.FullPath} {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Fatalf("inconsistent latest.json destroyed committed artifact %s: %v", kept, err)
 		}
 	}
 
-	// 4. Valid latest.json (seq=2), but inconsistent publish-intent.json (filename/identity mismatch
-	// or prune_pairs targeting committed latest) -> MUST fail closed and preserve ALL frames!
+	// 4. Valid latest.json (seq=2) retaining seq=1, even with tightened policy on Reconcile:
+	// MUST preserve committed seq=1 beside latest=seq=2 without deleting history!
 	goodLatBytes, _ := json.Marshal(p2.Latest)
 	if err := os.WriteFile(filepath.Join(store.OutDir, "latest.json"), goodLatBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	badIntentBytes, _ := json.Marshal(publishIntent{
-		SeriesID:    sid,
-		Seq:         2,
-		FullName:    filepath.Base(p2.Latest.FullPath),
-		PreviewName: filepath.Base(p2.Latest.PreviewPath),
-		PrunePairs: []prunePairRef{{
-			FullName:    filepath.Base(p2.Latest.FullPath),
-			PreviewName: filepath.Base(p2.Latest.PreviewPath),
-		}},
-	})
-	if err := os.WriteFile(intentPath, badIntentBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Reconcile(ret); err == nil || ErrorCodeOf(err) != CodeStorageError || ExitCodeOf(err) != 1 {
-		t.Fatalf("inconsistent publish-intent targeting latest got %v, want storage_error/1", err)
-	}
-	if _, err := os.Lstat(p2.Latest.FullPath); err != nil {
-		t.Fatalf("inconsistent intent destroyed latest frame: %v", err)
-	}
-	_ = os.Remove(intentPath)
-
-	// 5. Tightened retention on Reconcile MUST NOT delete committed frames before capture
-	// (preventing stale retained_count/bytes in latest.json if enumeration fails).
 	tight := RetentionConfig{MaxFrames: 1, MaxBytes: MinMaxBytes, MinRetain: 1}
 	if err := store.Reconcile(tight); err != nil {
 		t.Fatalf("Reconcile with tightened policy: %v", err)
@@ -428,7 +390,7 @@ func TestReconcilePreservesFramesOnCorruptLatestJSON(t *testing.T) {
 	}
 }
 
-func TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedPrune(t *testing.T) {
+func TestReconcileNonDestructiveAcrossSeriesAndIdempotentPrune(t *testing.T) {
 	base := shortTempDir(t)
 	outDir := filepath.Join(base, "mixed-recover")
 	store, err := OpenRootAndLock(outDir, true)
@@ -443,10 +405,12 @@ func TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedP
 	jpg := encodeJPEG(t, makeSolidImage(32, 32, color.RGBA{R: 60, G: 70, B: 80, A: 255}), 85)
 	sidA := "s-20261216T100000000000Z-000000000000000a"
 	sidB := "snap-20261216T100001000000Z-000000000000000b"
+	sidC := "snap-20261216T100002000000Z-000000000000000c"
 	tA := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	tB := time.Date(2026, 12, 16, 10, 0, 1, 0, time.UTC)
+	tC := time.Date(2026, 12, 16, 10, 0, 2, 0, time.UTC)
 
-	// Series A commits seq 1 and seq 2, but series.json has stale last_seq=1.
+	// Series A commits seq 1 and seq 2, with stale series.json.last_seq=1.
 	pA1, err := store.PlanAndPublishFramePair(ret, sidA, 1, tA, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
@@ -468,7 +432,7 @@ func TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedP
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reconcile MUST preserve A:1, A:2, AND B:1 (never delete A:2 due to stale series.json.last_seq!).
+	// Option B Reconcile MUST preserve A:1, A:2, AND B:1 (strictly non-destructive on complete pairs).
 	if err := store.Reconcile(ret); err != nil {
 		t.Fatalf("Reconcile mixed series: %v", err)
 	}
@@ -478,34 +442,60 @@ func TestReconcileMixedSeriesPreservesCommittedAfterSnapAndCompletesInterruptedP
 		}
 	}
 
-	// Simulate interrupted prune: latest.json already committed B:1, and publish-intent.json
-	// records that A:1 was scheduled to be pruned during B:1's commit.
-	// Even if Reconcile is now called with a LOOSER policy (MaxFrames: 100), it MUST finish pruning A:1!
-	intentBytes, _ := json.Marshal(publishIntent{
-		SeriesID:    sidB,
-		Seq:         1,
-		FullName:    filepath.Base(pB1.Latest.FullPath),
-		PreviewName: filepath.Base(pB1.Latest.PreviewPath),
-		PrunePairs: []prunePairRef{{
-			FullName:    filepath.Base(pA1.Latest.FullPath),
-			PreviewName: filepath.Base(pA1.Latest.PreviewPath),
-		}},
-	})
-	if err := os.WriteFile(filepath.Join(store.OutDir, ".tmp", publishIntentName), intentBytes, 0o600); err != nil {
-		t.Fatal(err)
+	// Next publish under max_frames=min_retain=1 MUST idempotently prune ALL older excess pairs
+	// (A:1, A:2, B:1) and leave ONLY C:1 cleanly!
+	retOne := RetentionConfig{MaxFrames: 1, MaxBytes: 1 << 20, MinRetain: 1}
+	pC1, err := store.PlanAndPublishFramePair(retOne, sidC, 1, tC, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	if err != nil {
+		t.Fatalf("publish under max_frames=min_retain=1: %v", err)
 	}
-	looser := RetentionConfig{MaxFrames: 100, MaxBytes: 10 << 20, MinRetain: 10}
-	if err := store.Reconcile(looser); err != nil {
-		t.Fatalf("Reconcile interrupted prune: %v", err)
+	if !pC1.Committed || pC1.Pruned != 3 || pC1.Latest.RetainedCount != 1 {
+		t.Fatalf("expected Committed=true Pruned=3 RetainedCount=1, got %+v", pC1)
 	}
-	if _, err := os.Lstat(pA1.Latest.FullPath); !os.IsNotExist(err) {
-		t.Fatal("interrupted prune failed to delete scheduled A:1 pair")
-	}
-	for _, kept := range []string{pA2.Latest.FullPath, pB1.Latest.FullPath} {
-		if _, err := os.Lstat(kept); err != nil {
-			t.Fatalf("interrupted prune deleted surviving frame %s: %v", kept, err)
+	for _, gone := range []string{pA1.Latest.FullPath, pA2.Latest.FullPath, pB1.Latest.FullPath} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected old pair pruned idempotently: %s", gone)
 		}
 	}
+	if _, err := os.Lstat(pC1.Latest.FullPath); err != nil {
+		t.Fatalf("expected newest C:1 kept: %v", err)
+	}
+
+	// Verify readOwnedJSONFromFD survives concurrent atomic WriteAtomicJSON replacements
+	// (corroborating Nlink==0 / inode-change bounded retry without spurious unsafe_path).
+	roStore, err := OpenRootReadOnly(store.OutDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roStore.Close()
+	var wg sync.WaitGroup
+	stopWrite := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopWrite:
+				return
+			default:
+				_ = store.WriteAtomicJSON("series.json", SeriesManifest{
+					Schema:   SchemaSeries,
+					SeriesID: sidA,
+					State:    StateRunning,
+					LastSeq:  int64(i + 1),
+				})
+			}
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		if _, rErr := roStore.ReadSeries(); rErr != nil {
+			close(stopWrite)
+			wg.Wait()
+			t.Fatalf("concurrent atomic rename caused spurious ReadSeries error at iter %d: %v", i, rErr)
+		}
+	}
+	close(stopWrite)
+	wg.Wait()
 }
 
 func TestCompareFramePairsTransitiveEqualSecondAndReorderedMtime(t *testing.T) {
