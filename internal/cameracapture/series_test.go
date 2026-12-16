@@ -921,6 +921,10 @@ if [ "$n" -eq 2 ]; then
     /bin/sleep 0.05
     tries=$((tries + 1))
   done
+  if [ ! -f %q/seen-1 ]; then
+    echo "seen-1 barrier missing" >&2
+    exit 1
+  fi
 elif [ "$n" -ge 3 ]; then
   # Hold capture 3+ until StopSeries cancels the process group so seq 3
   # can never coalesce seq 2's hook delivery or overwrite committed seq 2 latest.json.
@@ -931,7 +935,7 @@ echo "Input #0, avfoundation, from 'Bench Cam 4K:none':" >&2
 echo "  Stream #0:0, 1, 1/1000000: Video: rawvideo, 1 reference frame, uyvy422, 160x90, 0/1, 1000k tbn" >&2
 if [ "$n" -eq 1 ]; then /bin/cat %q; else /bin/cat %q; fi
 exit 0
-`, ovCtr, ovCtr, ovCtr, ovDir, ovF1, ovF2))
+`, ovCtr, ovCtr, ovCtr, ovDir, ovDir, ovF1, ovF2))
 	ovEvFile := filepath.Join(ovDir, "ov-events.jsonl")
 	ovHook := writeExecScript(t, ovDir, "ov-hook", fmt.Sprintf(`
 line=$(/bin/cat)
