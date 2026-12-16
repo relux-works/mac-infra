@@ -883,17 +883,22 @@ func TestSeriesGoldenWireJSONFields(t *testing.T) {
 		t.Fatalf("frameEventFromLatest overlay fields mismatch: %+v", evOverlay)
 	}
 	// Verify production supervisor tick path handles injected overlay encode failure fail-open:
-	// preserves diff_bbox, omits diff_overlay_path, increments diff_warnings, sets last_diff_warning,
-	// writes structured warning to attached warnOut, and emits matching hook event.
+	// preserves exact diff_bbox, omits diff_overlay_path/diff_overlay_bytes, increments diff_warnings,
+	// sets last_diff_warning, writes structured warning to attached warnOut, and emits matching
+	// committed latest.json + hook event.
 	ovDir := shortTempDir(t)
 	ovBg := color.RGBA{R: 30, G: 60, B: 120, A: 255}
 	ovRed := color.RGBA{R: 245, G: 20, B: 20, A: 255}
 	ovF1 := filepath.Join(ovDir, "ov1.jpg")
 	ovF2 := filepath.Join(ovDir, "ov2.jpg")
+	// 16x16 top-left patch aligns cleanly on JPEG 16x16 MCU boundary (0 spill into adjacent tiles):
+	// 160x90 -> 80x45 preview puts changed pixels in [0,8)x[0,8), covering 8x8 tiles (tc=0, tr=0..1)
+	// => exact DiffBBox{X: 0, Y: 0, W: 10, H: 11}.
+	wantOvBBox := DiffBBox{X: 0, Y: 0, W: 10, H: 11}
 	if err := os.WriteFile(ovF1, encodeJPEG(t, makeSolidImage(160, 90, ovBg), 85), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(ovF2, encodeJPEG(t, makePatchedImage(160, 90, ovBg, ovRed, image.Rect(0, 0, 20, 12)), 85), 0o600); err != nil {
+	if err := os.WriteFile(ovF2, encodeJPEG(t, makePatchedImage(160, 90, ovBg, ovRed, image.Rect(0, 0, 16, 16)), 85), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ovCtr := filepath.Join(ovDir, "ctr")
@@ -910,12 +915,23 @@ done
 n=1
 if [ -f %q ]; then n=$(($(cat %q) + 1)); fi
 echo "$n" > %q
+if [ "$n" -eq 2 ]; then
+  tries=0
+  while [ ! -f %q/seen-1 ] && [ "$tries" -lt 100 ]; do
+    /bin/sleep 0.05
+    tries=$((tries + 1))
+  done
+elif [ "$n" -ge 3 ]; then
+  # Hold capture 3+ until StopSeries cancels the process group so seq 3
+  # can never coalesce seq 2's hook delivery or overwrite committed seq 2 latest.json.
+  exec /bin/sleep 30
+fi
 echo "[in#0 @ 0x100] 'Bench Cam 4K' opened" >&2
 echo "Input #0, avfoundation, from 'Bench Cam 4K:none':" >&2
 echo "  Stream #0:0, 1, 1/1000000: Video: rawvideo, 1 reference frame, uyvy422, 160x90, 0/1, 1000k tbn" >&2
 if [ "$n" -eq 1 ]; then /bin/cat %q; else /bin/cat %q; fi
 exit 0
-`, ovCtr, ovCtr, ovCtr, ovF1, ovF2))
+`, ovCtr, ovCtr, ovCtr, ovDir, ovF1, ovF2))
 	ovEvFile := filepath.Join(ovDir, "ov-events.jsonl")
 	ovHook := writeExecScript(t, ovDir, "ov-hook", fmt.Sprintf(`
 line=$(/bin/cat)
@@ -925,8 +941,9 @@ if [ -n "$seq" ]; then : > %q/seen-"$seq"; fi
 `, ovEvFile, ovDir))
 	ovCfg := makeTestSeriesConfig(t, ovDir, "ov-fail-out", ovFF)
 	ovCfg.Capture.WarmupFrames = 0
+	ovCfg.Capture.CaptureTimeout = 8 * time.Second
 	ovCfg.Interval = 1 * time.Second
-	ovCfg.Duration = 15 * time.Second
+	ovCfg.Duration = 20 * time.Second
 	ovCfg.Diff = DiffConfig{MinDiff: 0.05, MinDiffSet: true, MaxSkipInterval: 10 * time.Second, MaxSkipIntervalSet: true, DiffOverlay: true}
 	ovCfg.Hook = HookConfig{Path: ovHook, Timeout: 3 * time.Second}
 	if err := ValidateSeriesConfig(&ovCfg); err != nil {
@@ -966,35 +983,81 @@ if [ -n "$seq" ]; then : > %q/seen-"$seq"; fi
 	encodeDiffOverlayFunc = func(preview image.Image, mask DiffTileMask, quality int) ([]byte, error) {
 		return nil, NewError(CodeFrameDecodeFailed, "injected overlay encoder fault", nil)
 	}
-	defer func() { encodeDiffOverlayFunc = origEncoder }()
 
 	var warnOutBuf bytes.Buffer
 	supDone := make(chan int, 1)
+	supJoined := false
+	var ovReady ReadinessReply
 	go func() {
 		supDone <- RunSupervisorWithStderr(readyDup, cfgDup, &warnOutBuf)
 	}()
-	var ovReady ReadinessReply
+	defer func() {
+		if !supJoined {
+			if ovReady.OK && ovReady.OutDir != "" && ovReady.SeriesID != "" {
+				_, _ = StopSeries(context.Background(), StopConfig{OutDir: ovReady.OutDir, SeriesID: ovReady.SeriesID, Timeout: 5 * time.Second})
+			}
+			<-supDone
+		}
+		encodeDiffOverlayFunc = origEncoder
+	}()
+
 	if err := json.NewDecoder(readyR).Decode(&ovReady); err != nil || !ovReady.OK {
 		_ = readyR.Close()
 		t.Fatalf("in-process supervisor readiness failed: %+v err=%v", ovReady, err)
 	}
 	_ = readyR.Close()
-	waitFileExists(t, filepath.Join(ovDir, "seen-2"), 8*time.Second)
+	waitFileExists(t, filepath.Join(ovDir, "seen-2"), 10*time.Second)
 	ovStop, err := StopSeries(context.Background(), StopConfig{OutDir: ovReady.OutDir, SeriesID: ovReady.SeriesID, Timeout: 5 * time.Second})
 	if err != nil || ovStop.State != StateStopped {
 		t.Fatalf("StopSeries ov-fail: rep=%+v err=%v", ovStop, err)
 	}
-	if rc := <-supDone; rc != 0 {
+	rc := <-supDone
+	supJoined = true
+	encodeDiffOverlayFunc = origEncoder
+	if rc != 0 {
 		t.Fatalf("in-process supervisor exit=%d, want 0", rc)
 	}
-	encodeDiffOverlayFunc = origEncoder
 
-	if ovStop.Series == nil || ovStop.Series.DiffWarnings != 1 || ovStop.Series.LastDiffWarning != DiffWarningOverlayRenderFailed {
+	if ovStop.Series == nil || ovStop.Series.FramesEmitted != 2 || ovStop.Series.LastSeq != 2 || ovStop.Series.DiffWarnings != 1 || ovStop.Series.LastDiffWarning != DiffWarningOverlayRenderFailed {
 		t.Fatalf("production supervisor render-fail counters mismatch: %+v", ovStop.Series)
 	}
-	if !strings.Contains(warnOutBuf.String(), "code="+DiffWarningOverlayRenderFailed) {
-		t.Fatalf("attached warnOut missing structured overlay render warning: %q", warnOutBuf.String())
+	wantWarnPrefix := fmt.Sprintf("mac-camera-capture: warning: series_id=%s seq=2 code=%s detail=", ovReady.SeriesID, DiffWarningOverlayRenderFailed)
+	if !strings.Contains(warnOutBuf.String(), wantWarnPrefix) || !strings.Contains(warnOutBuf.String(), "injected overlay encoder fault") {
+		t.Fatalf("attached warnOut missing structured overlay render warning %q: %q", wantWarnPrefix, warnOutBuf.String())
 	}
+
+	// Verify committed latest.json on disk for seq 2 preserves exact diff_bbox + diff_warning
+	// and omits both diff_overlay_path and diff_overlay_bytes.
+	rawOvLatest, err := os.ReadFile(filepath.Join(ovReady.OutDir, "latest.json"))
+	if err != nil {
+		t.Fatalf("read ov-fail latest.json: %v", err)
+	}
+	var ovLatest LatestManifest
+	if err := json.Unmarshal(rawOvLatest, &ovLatest); err != nil {
+		t.Fatalf("unmarshal ov-fail latest.json: %v", err)
+	}
+	var ovLatestMap map[string]any
+	if err := json.Unmarshal(rawOvLatest, &ovLatestMap); err != nil {
+		t.Fatalf("unmarshal ov-fail latest.json map: %v", err)
+	}
+	if ovLatest.SeriesID != ovReady.SeriesID || ovLatest.Seq != 2 || !ovLatest.Changed {
+		t.Fatalf("ov-fail committed latest.json header mismatch: %+v", ovLatest)
+	}
+	if ovLatest.DiffBBox == nil || *ovLatest.DiffBBox != wantOvBBox {
+		t.Fatalf("ov-fail latest.json diff_bbox=%+v, want %+v", ovLatest.DiffBBox, wantOvBBox)
+	}
+	if ovLatest.DiffWarning != DiffWarningOverlayRenderFailed || ovLatest.DiffOverlayPath != "" || ovLatest.DiffOverlayBytes != 0 {
+		t.Fatalf("ov-fail latest.json warning/overlay fields mismatch: %+v", ovLatest)
+	}
+	if ovLatestMap["diff_warning"] != DiffWarningOverlayRenderFailed {
+		t.Fatalf("ov-fail latest.json raw diff_warning=%v, want %q", ovLatestMap["diff_warning"], DiffWarningOverlayRenderFailed)
+	}
+	for _, k := range []string{"diff_overlay_path", "diff_overlay_bytes"} {
+		if _, has := ovLatestMap[k]; has {
+			t.Fatalf("ov-fail latest.json MUST omit %q: %s", k, string(rawOvLatest))
+		}
+	}
+
 	rawOvEvs, err := os.ReadFile(ovEvFile)
 	if err != nil {
 		t.Fatal(err)
@@ -1016,8 +1079,11 @@ if [ -n "$seq" ]; then : > %q/seen-"$seq"; fi
 		if _, hasOv := evMap["diff_overlay_path"]; hasOv {
 			t.Fatalf("injected render failure event MUST omit diff_overlay_path: %s", line)
 		}
-		if ev.DiffBBox == nil || ev.DiffWarning != DiffWarningOverlayRenderFailed {
-			t.Fatalf("injected render failure event must preserve diff_bbox and diff_warning: %+v", ev)
+		if evMap["diff_warning"] != DiffWarningOverlayRenderFailed {
+			t.Fatalf("injected render failure event raw diff_warning=%v, want %q", evMap["diff_warning"], DiffWarningOverlayRenderFailed)
+		}
+		if ev.DiffBBox == nil || *ev.DiffBBox != wantOvBBox || ev.DiffWarning != DiffWarningOverlayRenderFailed {
+			t.Fatalf("injected render failure event must preserve exact diff_bbox=%+v and diff_warning: got %+v", wantOvBBox, ev)
 		}
 	}
 	if !foundOvSeq2 {
