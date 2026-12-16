@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"os"
 	"os/exec"
@@ -18,6 +19,12 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// encodeDiffOverlayFunc allows white-box tests to inject deterministic overlay
+// encode failures directly through the production supervisor tick loop.
+var encodeDiffOverlayFunc = func(preview image.Image, mask DiffTileMask, quality int) ([]byte, error) {
+	return EncodeDiffOverlayJPEG(preview, mask, quality)
+}
 
 // Snap captures one verified single-shot frame pair, serialized against any
 // active series or concurrent snap via series.lock (LOCK_EX|LOCK_NB).
@@ -856,7 +863,7 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 		var diffJPEG []byte
 		if dec.Emit && dec.Warning == "" && cfg.Diff.DiffOverlay && dec.HasChangedTiles() {
 			var ovErr error
-			diffJPEG, ovErr = EncodeDiffOverlayJPEG(frame.PreviewImage, dec.TileMask, cfg.Capture.JPEGQuality)
+			diffJPEG, ovErr = encodeDiffOverlayFunc(frame.PreviewImage, dec.TileMask, cfg.Capture.JPEGQuality)
 			if ovErr != nil {
 				// Fail-open on overlay render/encode error: preserve DiffBBox, omit overlay path.
 				dec.Warning = DiffWarningOverlayRenderFailed

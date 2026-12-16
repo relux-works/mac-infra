@@ -836,6 +836,39 @@ func (s *DirStore) Reconcile(_ RetentionConfig) error {
 		return err
 	}
 
+	// Verify EVERY canonical sibling referenced by latest.json exists with valid
+	// regular-file/UID/0600 custody STRICTLY BEFORE unlinking any .tmp/ or frames/
+	// files (Nlink >= 1 here since a crashed .tmp/ Linkat alias may still hold Nlink==2;
+	// strict Nlink==1 is enforced in step 3 after step 2 drops proven .tmp/ aliases).
+	if latest != nil {
+		wantFullName, wantPrevName := canonicalFramePairNames(latest.SeriesID, latest.Seq)
+		reqNames := []string{wantFullName, wantPrevName}
+		if latest.DiffOverlayPath != "" {
+			reqNames = append(reqNames, canonicalDiffOverlayName(latest.SeriesID, latest.Seq))
+		}
+		for _, rname := range reqNames {
+			var st unix.Stat_t
+			if err := unix.Fstatat(s.framesFD, rname, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					return NewError(CodeStorageError, fmt.Sprintf("latest.json references missing sibling frames/%s; refusing recovery", rname), err)
+				}
+				return NewError(CodeStorageError, fmt.Sprintf("fstatat latest sibling frames/%s", rname), err)
+			}
+			if st.Mode&unix.S_IFMT != unix.S_IFREG {
+				return NewError(CodeUnsafePath, fmt.Sprintf("frames/%s is not a regular file", rname), nil)
+			}
+			if st.Uid != uint32(os.Getuid()) {
+				return NewError(CodeUnsafePermissions, fmt.Sprintf("frames/%s is not owned by current user", rname), nil)
+			}
+			if st.Mode&0o7777 != 0o600 {
+				return NewError(CodeUnsafePermissions, fmt.Sprintf("frames/%s mode %04o != 0600", rname, st.Mode&0o7777), nil)
+			}
+			if st.Nlink < 1 {
+				return NewError(CodeUnsafePath, fmt.Sprintf("frames/%s has invalid link count %d", rname, st.Nlink), nil)
+			}
+		}
+	}
+
 	// 2. Remove ONLY proven staging files in .tmp/ (drops crashed Linkat Nlink==2 back to 1).
 	tmpNames, err := readDirNamesFromFD(s.tmpFD)
 	if err != nil {

@@ -866,14 +866,15 @@ func TestDiffOverlayAtomicPublishRetentionPruningAndReconcile(t *testing.T) {
 		t.Fatalf("retained_bytes after pruning seq=1: got %d, want %d", p3.Latest.RetainedBytes, wantBytes23)
 	}
 
-	// 5. Simulate mid-prune crash orphan -diff.jpg + non-canonical zero-padded alias + crashed .tmp/.diff-<16hex>:
-	//    Reconcile MUST clean proven .tmp/.diff-* and canonical orphan -diff.jpg while preserving complete seq=2 & seq=3
-	//    and ignoring non-canonical 7-digit 0000003-diff.jpg (never collapsing onto canonical 000003-diff.jpg!).
+	// 5. Simulate mid-prune crash orphan -diff.jpg + non-canonical zero-padded alias on OVERLAY-FREE seq=2
+	//    + crashed .tmp/.diff-<16hex>:
+	//    Reconcile MUST clean proven .tmp/.diff-* and canonical orphan -diff.jpg while preserving complete seq=2 & seq=3,
+	//    and scanFramePairsStrict MUST NOT collapse non-canonical 0000002-diff.jpg onto overlay-free seq=2!
 	orphanDiff := filepath.Join(store.OutDir, "frames", sid+"-000099-diff.jpg")
 	if err := os.WriteFile(orphanDiff, diffJPG, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	nonCanonAlias := filepath.Join(store.OutDir, "frames", sid+"-0000003-diff.jpg")
+	nonCanonAlias := filepath.Join(store.OutDir, "frames", sid+"-0000002-diff.jpg")
 	if err := os.WriteFile(nonCanonAlias, diffJPG, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -889,6 +890,22 @@ func TestDiffOverlayAtomicPublishRetentionPruningAndReconcile(t *testing.T) {
 	}
 	if _, err := os.Lstat(tmpDiff); !os.IsNotExist(err) {
 		t.Fatalf("Reconcile did not remove proven temp %s", tmpDiff)
+	}
+	pairsAfter, err := store.scanFramePairsStrict()
+	if err != nil {
+		t.Fatalf("scanFramePairsStrict after Reconcile: %v", err)
+	}
+	foundSeq2 := false
+	for _, p := range pairsAfter {
+		if p.seriesID == sid && p.seq == 2 {
+			foundSeq2 = true
+			if p.hasDiff || p.diffBytes != 0 || p.diffName != "" {
+				t.Fatalf("non-canonical 0000002-diff.jpg collapsed onto overlay-free seq=2: %+v", p)
+			}
+		}
+	}
+	if !foundSeq2 {
+		t.Fatalf("seq=2 missing from scanFramePairsStrict: %+v", pairsAfter)
 	}
 	// Complete seq=3 (full, preview, diff) and unrecognized non-canonical alias MUST remain intact;
 	// remove non-canonical test file afterward so strict directory checks stay clean.
@@ -946,19 +963,36 @@ func TestDiffOverlayAtomicPublishRetentionPruningAndReconcile(t *testing.T) {
 		t.Fatalf("Reconcile after simulated temp-unlink fault: %v", err)
 	}
 
-	// 7. Incomplete referenced latest.json set (e.g., overlay-only left behind after missing full/preview)
-	//    MUST fail closed in Reconcile BEFORE admitting publication while preserving its remaining overlay file!
+	// 7. Incomplete referenced latest.json set (overlay-only AND all-siblings-missing) MUST fail closed
+	//    STRICTLY BEFORE any .tmp/ or frames/ unlink while preserving both .tmp staging and remaining files!
 	if err := os.Remove(p3.Latest.FullPath); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(p3.Latest.PreviewPath); err != nil {
 		t.Fatal(err)
 	}
+	tmpCanary := filepath.Join(store.OutDir, ".tmp", ".diff-0123456789abcdef")
+	if err := os.WriteFile(tmpCanary, diffJPG, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
-		t.Fatalf("incomplete referenced latest.json set: Reconcile got %v, want storage_error", err)
+		t.Fatalf("overlay-only latest.json set: Reconcile got %v, want storage_error", err)
+	}
+	if _, err := os.Lstat(tmpCanary); err != nil {
+		t.Fatalf("Reconcile unlinked .tmp canary before failing closed on incomplete latest: %v", err)
 	}
 	if _, err := os.Lstat(p3.Latest.DiffOverlayPath); err != nil {
 		t.Fatalf("Reconcile deleted remaining overlay of incomplete latest set: %v", err)
+	}
+	// Also test ALL referenced siblings missing -> MUST still fail closed and preserve .tmp canary!
+	if err := os.Remove(p3.Latest.DiffOverlayPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
+		t.Fatalf("all-missing latest.json set: Reconcile got %v, want storage_error", err)
+	}
+	if _, err := os.Lstat(tmpCanary); err != nil {
+		t.Fatalf("Reconcile unlinked .tmp canary before failing closed on all-missing latest: %v", err)
 	}
 }
 
