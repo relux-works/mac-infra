@@ -1,5 +1,5 @@
 {
-  "board_seq": 298,
+  "board_seq": 308,
   "edges": [
     {
       "kind": "supports",
@@ -189,8 +189,8 @@
       "entity_id": "ent_cdeypnphgbqqt4wcoiquid7qe4",
       "file": "specs/SPEC-008.md",
       "key": "SPEC-008",
-      "rev_id": "rev_3wgii5rtlsbtykl26w7kpsfr2y",
-      "rev_no": 7,
+      "rev_id": "rev_n6mgdjs5p6smvlsgobzm4y5acu",
+      "rev_no": 8,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-008: Local Camera Capture, Retention, and Bounded Frame-Event Hook Contract",
@@ -288,7 +288,7 @@
       "rev_id": "rev_tl6e225musirt5hwwqppsdzcea",
       "rev_no": 7,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-008: Local camera capture, retention & frame-event hook conformance suite",
       "type": "conformance"
     }
