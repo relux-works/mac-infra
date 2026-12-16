@@ -866,10 +866,15 @@ func TestDiffOverlayAtomicPublishRetentionPruningAndReconcile(t *testing.T) {
 		t.Fatalf("retained_bytes after pruning seq=1: got %d, want %d", p3.Latest.RetainedBytes, wantBytes23)
 	}
 
-	// 5. Simulate mid-prune crash orphan -diff.jpg + crashed .tmp/.diff-<16hex>, then run Reconcile:
-	//    Reconcile MUST clean proven .tmp/.diff-* and orphan -diff.jpg while preserving complete seq=2 & seq=3!
+	// 5. Simulate mid-prune crash orphan -diff.jpg + non-canonical zero-padded alias + crashed .tmp/.diff-<16hex>:
+	//    Reconcile MUST clean proven .tmp/.diff-* and canonical orphan -diff.jpg while preserving complete seq=2 & seq=3
+	//    and ignoring non-canonical 7-digit 0000003-diff.jpg (never collapsing onto canonical 000003-diff.jpg!).
 	orphanDiff := filepath.Join(store.OutDir, "frames", sid+"-000099-diff.jpg")
 	if err := os.WriteFile(orphanDiff, diffJPG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonCanonAlias := filepath.Join(store.OutDir, "frames", sid+"-0000003-diff.jpg")
+	if err := os.WriteFile(nonCanonAlias, diffJPG, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tmpDiff := filepath.Join(store.OutDir, ".tmp", ".diff-abcdef0123456789")
@@ -885,31 +890,45 @@ func TestDiffOverlayAtomicPublishRetentionPruningAndReconcile(t *testing.T) {
 	if _, err := os.Lstat(tmpDiff); !os.IsNotExist(err) {
 		t.Fatalf("Reconcile did not remove proven temp %s", tmpDiff)
 	}
-	// Complete seq=3 (full, preview, diff) MUST remain intact!
-	for _, keep := range []string{p3.Latest.FullPath, p3.Latest.PreviewPath, p3.Latest.DiffOverlayPath} {
+	// Complete seq=3 (full, preview, diff) and unrecognized non-canonical alias MUST remain intact;
+	// remove non-canonical test file afterward so strict directory checks stay clean.
+	for _, keep := range []string{p3.Latest.FullPath, p3.Latest.PreviewPath, p3.Latest.DiffOverlayPath, nonCanonAlias} {
 		if _, err := os.Lstat(keep); err != nil {
-			t.Fatalf("Reconcile damaged complete set file %s: %v", keep, err)
+			t.Fatalf("Reconcile damaged file %s: %v", keep, err)
 		}
 	}
+	_ = os.Remove(nonCanonAlias)
 
 	// 6. Pre-rename expiry rollback MUST remove full, preview, AND diff.jpg even when
-	//    manifest-temp unlink ALSO fails (Gate-1 P1-5 closure: independent expired flag + storage error priority)!
+	//    manifest-temp unlink ALSO fails (Gate-1 P1-5 closure: deterministic post-staging clock jump!).
 	tmpDirPath := filepath.Join(store.OutDir, ".tmp")
+	fixedNow := now.Add(3 * time.Second)
+	fixedDeadline := fixedNow.Add(10 * time.Second)
+	hookFired := false
+	nowForDeadlineCheckForTest = func() time.Time { return fixedNow }
 	afterStageManifestForTest = func() {
+		hookFired = true
+		// Advance test clock past deadline strictly AFTER manifest temp staging,
+		// and make .tmp read-only so unlinkIfExists fails with EACCES.
+		fixedNow = fixedDeadline.Add(time.Second)
 		_ = os.Chmod(tmpDirPath, 0o500)
-		time.Sleep(35 * time.Millisecond)
 	}
 	defer func() {
 		afterStageManifestForTest = nil
+		nowForDeadlineCheckForTest = nil
 		_ = os.Chmod(tmpDirPath, 0o700)
 	}()
-	pubExp, expErr := store.PlanAndPublishFramePair(ret, sid, 4, now.Add(3*time.Second), time.Now().Add(20*time.Millisecond), fullJPG, prevJPG, diffJPG, LatestManifest{
+	pubExp, expErr := store.PlanAndPublishFramePair(ret, sid, 4, now.Add(3*time.Second), fixedDeadline, fullJPG, prevJPG, diffJPG, LatestManifest{
 		Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24,
 	})
 	afterStageManifestForTest = nil
+	nowForDeadlineCheckForTest = nil
 	_ = os.Chmod(tmpDirPath, 0o700)
-	if pubExp.Committed || ErrorCodeOf(expErr) != CodeStorageError {
-		t.Fatalf("pre-rename expiry with temp-unlink failure: committed=%t err=%v, want committed=false storage_error", pubExp.Committed, expErr)
+	if !hookFired {
+		t.Fatal("afterStageManifestForTest was not exercised")
+	}
+	if pubExp.Committed || ErrorCodeOf(expErr) != CodeStorageError || !strings.Contains(expErr.Error(), "cleanup expired temp") {
+		t.Fatalf("pre-rename expiry with temp-unlink failure: committed=%t err=%v, want committed=false storage_error(cleanup expired temp)", pubExp.Committed, expErr)
 	}
 	// All three newly linked seq=4 siblings MUST be rolled back cleanly!
 	for _, suf := range []string{"-000004-full.jpg", "-000004-preview.jpg", "-000004-diff.jpg"} {
@@ -925,6 +944,21 @@ func TestDiffOverlayAtomicPublishRetentionPruningAndReconcile(t *testing.T) {
 	// Clean the leftover staged manifest temp via Reconcile.
 	if err := store.Reconcile(ret); err != nil {
 		t.Fatalf("Reconcile after simulated temp-unlink fault: %v", err)
+	}
+
+	// 7. Incomplete referenced latest.json set (e.g., overlay-only left behind after missing full/preview)
+	//    MUST fail closed in Reconcile BEFORE admitting publication while preserving its remaining overlay file!
+	if err := os.Remove(p3.Latest.FullPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p3.Latest.PreviewPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
+		t.Fatalf("incomplete referenced latest.json set: Reconcile got %v, want storage_error", err)
+	}
+	if _, err := os.Lstat(p3.Latest.DiffOverlayPath); err != nil {
+		t.Fatalf("Reconcile deleted remaining overlay of incomplete latest set: %v", err)
 	}
 }
 

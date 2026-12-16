@@ -870,18 +870,56 @@ func TestSeriesGoldenWireJSONFields(t *testing.T) {
 		}
 	}
 
-	// Verify frameEventFromLatest copies diff_overlay_path, diff_bbox, and diff_warning cleanly.
-	ev := frameEventFromLatest(LatestManifest{
+	// Verify frameEventFromLatest copies diff_overlay_path + diff_bbox on normal overlay
+	// AND preserves diff_bbox while omitting diff_overlay_path on overlay render failure (SPEC §3 row 75).
+	evOverlay := frameEventFromLatest(LatestManifest{
 		SeriesID:        m.SeriesID,
 		Seq:             2,
 		FullPath:        "/private/tmp/a-full.jpg",
 		PreviewPath:     "/private/tmp/a-preview.jpg",
 		DiffOverlayPath: "/private/tmp/a-diff.jpg",
 		DiffBBox:        &DiffBBox{X: 10, Y: 20, W: 30, H: 40},
-		DiffWarning:     DiffWarningOverlayRenderFailed,
 	})
-	if ev.DiffOverlayPath != "/private/tmp/a-diff.jpg" || ev.DiffBBox == nil || *ev.DiffBBox != (DiffBBox{X: 10, Y: 20, W: 30, H: 40}) || ev.DiffWarning != DiffWarningOverlayRenderFailed {
-		t.Fatalf("frameEventFromLatest dropped diff fields: %+v", ev)
+	if evOverlay.DiffOverlayPath != "/private/tmp/a-diff.jpg" || evOverlay.DiffBBox == nil || *evOverlay.DiffBBox != (DiffBBox{X: 10, Y: 20, W: 30, H: 40}) || evOverlay.DiffWarning != "" {
+		t.Fatalf("frameEventFromLatest overlay fields mismatch: %+v", evOverlay)
+	}
+	// Exercise injected overlay render failure (invalid JPEGQuality=0) with preserved DiffBBox,
+	// omitted DiffOverlayPath, DiffWarnings==1, LastDiffWarning, and attached warnOut!
+	if _, ovErr := EncodeDiffOverlayJPEG(makeSolidImage(16, 16, color.RGBA{R: 10, G: 20, B: 30, A: 255}), DiffTileMask{Width: 16, Height: 16, Cols: 8, Rows: 8, Changed: make([]bool, 64)}, 0); ovErr == nil {
+		t.Fatal("expected EncodeDiffOverlayJPEG error on invalid quality=0")
+	}
+	var warnOutBuf bytes.Buffer
+	warnSup := &supervisor{seriesID: m.SeriesID, warnOut: &warnOutBuf}
+	failLatest := LatestManifest{
+		SeriesID:    m.SeriesID,
+		Seq:         3,
+		FullPath:    "/private/tmp/b-full.jpg",
+		PreviewPath: "/private/tmp/b-preview.jpg",
+		DiffBBox:    &DiffBBox{X: 10, Y: 20, W: 30, H: 40},
+		DiffWarning: DiffWarningOverlayRenderFailed,
+	}
+	warnSup.logDiffWarning(3, failLatest.DiffWarning, "injected render failure")
+	warnSup.recordEmitted(3, PublishResult{Committed: true, Latest: failLatest})
+	if warnSup.manifest.DiffWarnings != 1 || warnSup.manifest.LastDiffWarning != DiffWarningOverlayRenderFailed {
+		t.Fatalf("recordEmitted diff warning counters mismatch: %+v", warnSup.manifest)
+	}
+	if !strings.Contains(warnOutBuf.String(), "code="+DiffWarningOverlayRenderFailed) {
+		t.Fatalf("attached warnOut missing structured warning: %q", warnOutBuf.String())
+	}
+	evFail := frameEventFromLatest(failLatest)
+	rawEvFail, err := json.Marshal(evFail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evFailMap map[string]any
+	if err := json.Unmarshal(rawEvFail, &evFailMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasOv := evFailMap["diff_overlay_path"]; hasOv {
+		t.Fatalf("render failure event MUST omit diff_overlay_path: %s", string(rawEvFail))
+	}
+	if evFail.DiffBBox == nil || *evFail.DiffBBox != (DiffBBox{X: 10, Y: 20, W: 30, H: 40}) || evFail.DiffWarning != DiffWarningOverlayRenderFailed {
+		t.Fatalf("render failure event must preserve diff_bbox and diff_warning: %+v", evFail)
 	}
 
 	// ControlResponse during starting MUST always serialize last_seq=0.
@@ -1059,8 +1097,8 @@ fi
 	cfg := makeTestSeriesConfig(t, dir, "diff-e2e", fakeFF)
 	cfg.Capture.WarmupFrames = 0
 	cfg.Capture.Retention = RetentionConfig{MaxFrames: 3, MaxBytes: 1 << 20, MinRetain: 1}
-	cfg.Interval = 1 * time.Second
-	cfg.Duration = 25 * time.Second
+	cfg.Interval = 1500 * time.Millisecond
+	cfg.Duration = 30 * time.Second
 	cfg.Diff = DiffConfig{
 		MinDiff:            0.05,
 		MinDiffSet:         true,
@@ -1084,7 +1122,7 @@ fi
 	}
 
 	// Wait until 5 frames have been emitted (so seq 2 with diff.jpg has been published AND later pruned by seq 5!).
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		st, sErr := StatusSeries("", reply.OutDir)
 		if sErr == nil && st.Series != nil && st.Series.FramesEmitted >= 5 {
@@ -1103,12 +1141,13 @@ fi
 		t.Fatalf("expected exactly 1 diff_dimension_mismatch warning, got count=%d last=%q", stopRep.Series.DiffWarnings, stopRep.Series.LastDiffWarning)
 	}
 
-	// Inspect hook events across seq 1..5.
+	// Inspect raw JSON and decoded hook events UNCONDITIONALLY across seq 1..4.
 	rawEv, err := os.ReadFile(eventsFile)
 	if err != nil {
 		t.Fatalf("read hook events: %v", err)
 	}
 	bySeq := map[int64]FrameEvent{}
+	rawBySeq := map[int64]map[string]any{}
 	for _, line := range strings.Split(strings.TrimSpace(string(rawEv)), "\n") {
 		if line == "" {
 			continue
@@ -1117,24 +1156,55 @@ fi
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			t.Fatalf("unmarshal hook event %q: %v", line, err)
 		}
+		var rawMap map[string]any
+		if err := json.Unmarshal([]byte(line), &rawMap); err != nil {
+			t.Fatalf("unmarshal raw hook map %q: %v", line, err)
+		}
 		bySeq[ev.Seq] = ev
+		rawBySeq[ev.Seq] = rawMap
 	}
+	// Seq 1: baseline omits diff_bbox, diff_overlay_path, diff_warning on wire.
+	if _, ok1 := bySeq[1]; !ok1 {
+		t.Fatalf("missing seq 1 hook event (got seqs=%v)", bySeq)
+	}
+	for _, k := range []string{"diff_bbox", "diff_overlay_path", "diff_warning"} {
+		if _, has := rawBySeq[1][k]; has {
+			t.Fatalf("seq 1 raw hook JSON must omit %q: %+v", k, rawBySeq[1])
+		}
+	}
+	// Seq 2: changed frame emits diff_bbox + diff_overlay_path and omits diff_warning.
 	ev2, ok2 := bySeq[2]
 	if !ok2 || !ev2.Changed || ev2.DiffBBox == nil || ev2.DiffOverlayPath == "" || ev2.DiffWarning != "" {
 		t.Fatalf("seq 2 hook event missing diff_bbox or diff_overlay_path: %+v (all=%+v)", ev2, bySeq)
+	}
+	if _, hasWarn := rawBySeq[2]["diff_warning"]; hasWarn {
+		t.Fatalf("seq 2 raw hook JSON must omit diff_warning: %+v", rawBySeq[2])
 	}
 	if ev2.DiffBBox.X < 0 || ev2.DiffBBox.Y < 0 || ev2.DiffBBox.W <= 0 || ev2.DiffBBox.H <= 0 ||
 		ev2.DiffBBox.X+ev2.DiffBBox.W > ev2.PreviewWidth || ev2.DiffBBox.Y+ev2.DiffBBox.H > ev2.PreviewHeight {
 		t.Fatalf("seq 2 diff_bbox out of bounds: %+v", ev2)
 	}
-	if ev3, ok3 := bySeq[3]; ok3 {
-		if ev3.Changed || ev3.DiffBBox != nil || ev3.DiffOverlayPath != "" {
-			t.Fatalf("seq 3 static forced_confirm should omit bbox & overlay: %+v", ev3)
+	// Seq 3: static forced_confirm MUST be delivered and omit diff_bbox, diff_overlay_path, diff_warning.
+	ev3, ok3 := bySeq[3]
+	if !ok3 || ev3.Changed || ev3.DiffBBox != nil || ev3.DiffOverlayPath != "" || ev3.DiffWarning != "" {
+		t.Fatalf("seq 3 static forced_confirm mismatch: ok=%t ev=%+v (all=%+v)", ok3, ev3, bySeq)
+	}
+	for _, k := range []string{"diff_bbox", "diff_overlay_path", "diff_warning"} {
+		if _, has := rawBySeq[3][k]; has {
+			t.Fatalf("seq 3 raw hook JSON must omit %q: %+v", k, rawBySeq[3])
 		}
 	}
-	if ev4, ok4 := bySeq[4]; ok4 {
-		if ev4.DiffWarning != DiffWarningDimensionMismatch || ev4.DiffBBox != nil || ev4.DiffOverlayPath != "" {
-			t.Fatalf("seq 4 dimension mismatch should carry warning and omit bbox/overlay: %+v", ev4)
+	// Seq 4: dimension mismatch MUST be delivered with diff_warning and omit diff_bbox & diff_overlay_path!
+	ev4, ok4 := bySeq[4]
+	if !ok4 || ev4.DiffWarning != DiffWarningDimensionMismatch || ev4.DiffBBox != nil || ev4.DiffOverlayPath != "" {
+		t.Fatalf("seq 4 dimension mismatch event missing/invalid: ok=%t ev=%+v (all=%+v)", ok4, ev4, bySeq)
+	}
+	if rawBySeq[4]["diff_warning"] != DiffWarningDimensionMismatch {
+		t.Fatalf("seq 4 raw JSON diff_warning=%v, want %q", rawBySeq[4]["diff_warning"], DiffWarningDimensionMismatch)
+	}
+	for _, k := range []string{"diff_bbox", "diff_overlay_path"} {
+		if _, has := rawBySeq[4][k]; has {
+			t.Fatalf("seq 4 raw hook JSON must omit %q: %+v", k, rawBySeq[4])
 		}
 	}
 	// Verify seq 2 diff.jpg actually existed with exact 0600 permissions when hook fired.

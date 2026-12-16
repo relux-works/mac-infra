@@ -11,6 +11,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestStaticDiffExplicitZeroDisablesFiltering(t *testing.T) {
@@ -31,12 +33,19 @@ func TestStaticDiffExplicitZeroDisablesFiltering(t *testing.T) {
 	}
 	tr.CommitEmitted(img, d2, t0.Add(time.Second))
 
-	// Even with min_diff == 0, invalid nil preview MUST fail-open with DiffWarningEvalFailed.
+	// Even with min_diff == 0, invalid nil or typed-nil preview MUST fail-open with DiffWarningEvalFailed.
 	dBad := tr.Evaluate(nil, t0.Add(2*time.Second))
 	if !dBad.Emit || !dBad.Changed || dBad.DiffBBox != nil || dBad.Warning != DiffWarningEvalFailed {
 		t.Fatalf("nil preview with min_diff=0: %+v", dBad)
 	}
 	tr.CommitEmitted(nil, dBad, t0.Add(2*time.Second))
+
+	var typedNil *image.RGBA
+	dTypedNil := tr.Evaluate(typedNil, t0.Add(2500*time.Millisecond))
+	if !dTypedNil.Emit || !dTypedNil.Changed || dTypedNil.DiffBBox != nil || dTypedNil.Warning != DiffWarningEvalFailed {
+		t.Fatalf("typed-nil preview with min_diff=0: %+v", dTypedNil)
+	}
+	tr.CommitEmitted(typedNil, dTypedNil, t0.Add(2500*time.Millisecond))
 
 	// Next valid frame cleanly reacquires baseline with no warning and no bbox.
 	dRec := tr.Evaluate(img, t0.Add(3*time.Second))
@@ -240,8 +249,28 @@ func TestRefuseMissingMinDiffAndDiffOverlayWithZeroMinDiff(t *testing.T) {
 			}
 			_ = cfgW.Close()
 
+			// Pass duplicated descriptors so RunSupervisorWithStderr owns and closes
+			// its own FDs without racing Go finalizers on readyW/cfgR.
+			readyDup, err := unix.Dup(int(readyW.Fd()))
+			if err != nil {
+				_ = readyR.Close()
+				_ = readyW.Close()
+				_ = cfgR.Close()
+				t.Fatal(err)
+			}
+			cfgDup, err := unix.Dup(int(cfgR.Fd()))
+			if err != nil {
+				_ = unix.Close(readyDup)
+				_ = readyR.Close()
+				_ = readyW.Close()
+				_ = cfgR.Close()
+				t.Fatal(err)
+			}
+			_ = readyW.Close()
+			_ = cfgR.Close()
+
 			var warnBuf bytes.Buffer
-			exitCode := RunSupervisorWithStderr(int(readyW.Fd()), int(cfgR.Fd()), &warnBuf)
+			exitCode := RunSupervisorWithStderr(readyDup, cfgDup, &warnBuf)
 			var reply ReadinessReply
 			decErr := json.NewDecoder(readyR).Decode(&reply)
 			_ = readyR.Close()
@@ -369,18 +398,9 @@ func TestDiffOverlayPixelExactAndCleanPreviewPreserved(t *testing.T) {
 
 	// 2. Verify EVERY pixel of pre-encode overlay buffer:
 	//    - Inside changed tile [25,37)x[28,37): 100% bit-exact unmodified RGB (zero tinting, zero box lines).
-	//    - Outside changed tile: dimmed to exact (c*85+128)>>8 (~33.2%, strictly >0 and <50%).
-	wantStatic := color.RGBA{
-		R: uint8((uint16(staticCol.R)*DiffOverlayDimFactorNum + DiffOverlayDimFactorDen/2) >> 8),
-		G: uint8((uint16(staticCol.G)*DiffOverlayDimFactorNum + DiffOverlayDimFactorDen/2) >> 8),
-		B: uint8((uint16(staticCol.B)*DiffOverlayDimFactorNum + DiffOverlayDimFactorDen/2) >> 8),
-		A: 255,
-	}
-	if wantStatic.R == 0 || wantStatic.R >= staticCol.R/2 ||
-		wantStatic.G == 0 || wantStatic.G >= staticCol.G/2 ||
-		wantStatic.B == 0 || wantStatic.B >= staticCol.B/2 {
-		t.Fatalf("dimmed static color %+v not strictly in (0, 50%%) of %+v", wantStatic, staticCol)
-	}
+	//    - Outside changed tile: dimmed to independently calculated ~33.2% RGB:
+	//      (150*85+128)>>8 = 50, (120*85+128)>>8 = 40, (90*85+128)>>8 = 30.
+	wantStatic := color.RGBA{R: 50, G: 40, B: 30, A: 255}
 	for y := 0; y < 75; y++ {
 		for x := 0; x < 100; x++ {
 			got := overlay.RGBAAt(x, y)
@@ -446,7 +466,18 @@ func TestDiffFailOpenDimensionChangeAndEvalFallback(t *testing.T) {
 	}
 	tr.CommitEmitted(nil, d4, t0.Add(3*time.Second))
 
-	// Frame 5: invalid 0x0 non-nil image MUST also fail-open and NOT overwrite baseline with invalid bounds.
+	// Frame 5: typed-nil (*image.RGBA)(nil) and invalid 0x0 image MUST both fail-open
+	// without panicking and MUST NOT overwrite baseline with invalid bounds.
+	var typedNil *image.RGBA
+	dTyped := tr.Evaluate(typedNil, t0.Add(3500*time.Millisecond))
+	if !dTyped.Emit || !dTyped.Changed || !dTyped.ForcedConfirm || dTyped.DiffBBox != nil || dTyped.Warning != DiffWarningEvalFailed {
+		t.Fatalf("typed-nil preview fail-open: %+v", dTyped)
+	}
+	tr.CommitEmitted(typedNil, dTyped, t0.Add(3500*time.Millisecond))
+	if _, err := RenderDiffOverlayImage(typedNil, DiffTileMask{Width: 1, Height: 1, Cols: 1, Rows: 1, Changed: []bool{true}}); err == nil {
+		t.Fatal("RenderDiffOverlayImage must reject typed-nil image without panicking")
+	}
+
 	zeroImg := image.NewRGBA(image.Rect(0, 0, 0, 0))
 	d5 := tr.Evaluate(zeroImg, t0.Add(4*time.Second))
 	if !d5.Emit || !d5.Changed || !d5.ForcedConfirm || d5.DiffBBox != nil || d5.Warning != DiffWarningEvalFailed {

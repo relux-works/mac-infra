@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"reflect"
 	"time"
 )
 
@@ -46,6 +47,9 @@ func (d DiffDecision) HasChangedTiles() bool {
 
 func isValidImage(img image.Image) bool {
 	if img == nil {
+		return false
+	}
+	if v := reflect.ValueOf(img); v.Kind() == reflect.Ptr && v.IsNil() {
 		return false
 	}
 	b := img.Bounds()

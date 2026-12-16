@@ -22,9 +22,20 @@ import (
 
 var provenTempPattern = regexp.MustCompile(`^\.(full|prev|diff|manifest)-[0-9a-f]{16}$`)
 
-// afterStageManifestForTest is an internal white-box hook used solely by unit
-// tests to deterministically exercise pre-Renameat expiry + cleanup fault paths.
-var afterStageManifestForTest func()
+// afterStageManifestForTest and nowForDeadlineCheckForTest are internal white-box
+// hooks used solely by unit tests to deterministically exercise pre-Renameat expiry
+// and cleanup fault paths without wall-clock races.
+var (
+	afterStageManifestForTest  func()
+	nowForDeadlineCheckForTest func() time.Time
+)
+
+func deadlineNow() time.Time {
+	if nowForDeadlineCheckForTest != nil {
+		return nowForDeadlineCheckForTest()
+	}
+	return time.Now()
+}
 
 type DirStore struct {
 	OutDir   string
@@ -601,7 +612,9 @@ func (s *DirStore) scanFramePairsStrict() ([]framePair, error) {
 		}
 		sid := m[1]
 		seq, err := strconv.ParseInt(m[2], 10, 64)
-		if err != nil || seq <= 0 {
+		if err != nil || seq <= 0 || m[2] != fmt.Sprintf("%06d", seq) {
+			// Require exact canonical %06d formatting so zero-padded aliases
+			// like 0000002-diff.jpg never collapse onto 000002-diff.jpg.
 			continue
 		}
 		kind := m[3]
@@ -860,6 +873,18 @@ func (s *DirStore) Reconcile(_ RetentionConfig) error {
 	if err != nil {
 		return err
 	}
+	// Fail closed BEFORE any cleanup mutation if latest.json references an
+	// incomplete frame set (e.g., overlay-only or half-pair), preserving its
+	// remaining files and preventing a subsequent publish from stranding orphans.
+	if latest != nil {
+		for _, p := range pairs {
+			if p.seriesID == latest.SeriesID && p.seq == latest.Seq {
+				if !p.complete() || (latest.DiffOverlayPath != "" && !p.hasDiff) {
+					return NewError(CodeStorageError, "latest.json references an incomplete frame set; refusing recovery", nil)
+				}
+			}
+		}
+	}
 	framesChanged := false
 	for _, p := range pairs {
 		isLatest := latest != nil && p.seriesID == latest.SeriesID && p.seq == latest.Seq
@@ -1080,7 +1105,7 @@ func (s *DirStore) writeAtomicJSONCommit(name string, v any, deadline time.Time)
 		afterStageManifestForTest()
 	}
 	// Recheck absolute deadline strictly BEFORE atomic Renameat visibility point.
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	if !deadline.IsZero() && !deadlineNow().Before(deadline) {
 		if _, uErr := unlinkIfExists(s.tmpFD, tmpName); uErr != nil {
 			return false, true, NewError(CodeStorageError, fmt.Sprintf("cleanup expired temp %s", name), uErr)
 		}
@@ -1135,7 +1160,7 @@ func (s *DirStore) PlanAndPublishFramePair(
 	if !s.locked {
 		return out, NewError(CodeStorageError, "publish requires series.lock", nil)
 	}
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	if !deadline.IsZero() && !deadlineNow().Before(deadline) {
 		return out, NewError(CodeCaptureTimeout, "series duration expired before publication", nil)
 	}
 	fullName, previewName := canonicalFramePairNames(seriesID, seq)
@@ -1268,7 +1293,7 @@ func (s *DirStore) PlanAndPublishFramePair(
 	}
 
 	// Revalidate deadline strictly BEFORE staging & renaming latest.json.
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	if !deadline.IsZero() && !deadlineNow().Before(deadline) {
 		return out, rollbackExpiredPair(nil)
 	}
 
