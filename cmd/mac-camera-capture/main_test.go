@@ -80,10 +80,10 @@ exit 1
 		t.Fatalf("screen snap refusal: code=%d err=%q", code, errBuf.String())
 	}
 
-	// Refusal exit code 2 for unbounded duration.
+	// Refusal exit code 2 for unbounded duration (explicit --min-diff 0 isolates duration check).
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--duration", "0s", "--out-dir", filepath.Join(dir, "s-out")}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), "invalid_args") {
+	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--min-diff", "0", "--duration", "0s", "--out-dir", filepath.Join(dir, "s-out")}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), "invalid_args") || !strings.Contains(errBuf.String(), "--duration") {
 		t.Fatalf("unbounded duration refusal: code=%d err=%q", code, errBuf.String())
 	}
 }
@@ -153,10 +153,20 @@ exit 1
 	if code := run([]string{"series", "--json"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) {
 		t.Fatalf("series --json: code=%d err=%q", code, errBuf.String())
 	}
-	// Explicit nonpositive --hook-timeout without --on-frame MUST fail closed invalid_args/2.
+	// Explicit nonpositive --hook-timeout without --on-frame MUST fail closed invalid_args/2 (explicit --min-diff 0 isolates hook-timeout check).
 	errBuf.Reset()
-	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--out-dir", filepath.Join(dir, "s-ht"), "--hook-timeout", "0s"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) {
+	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--min-diff", "0", "--out-dir", filepath.Join(dir, "s-ht"), "--hook-timeout", "0s"}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) || !strings.Contains(errBuf.String(), "--hook-timeout") {
 		t.Fatalf("series start --hook-timeout 0s: code=%d err=%q", code, errBuf.String())
+	}
+	// Omitting --min-diff on series start MUST fail closed with exit 2 invalid_args (never silent 0.0 default).
+	errBuf.Reset()
+	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--out-dir", filepath.Join(dir, "s-nomd")}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) || !strings.Contains(errBuf.String(), "--min-diff") {
+		t.Fatalf("series start without --min-diff: code=%d err=%q", code, errBuf.String())
+	}
+	// Passing --diff-overlay with explicit --min-diff 0 MUST fail closed with exit 2 invalid_args.
+	errBuf.Reset()
+	if code := run([]string{"series", "start", "--json", "--ffmpeg", fake, "--min-diff", "0", "--diff-overlay", "--out-dir", filepath.Join(dir, "s-badov")}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), `"invalid_args"`) || !strings.Contains(errBuf.String(), "--diff-overlay") {
+		t.Fatalf("series start --min-diff 0 --diff-overlay: code=%d err=%q", code, errBuf.String())
 	}
 }
 

@@ -20,7 +20,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var provenTempPattern = regexp.MustCompile(`^\.(full|prev|manifest)-[0-9a-f]{16}$`)
+var provenTempPattern = regexp.MustCompile(`^\.(full|prev|diff|manifest)-[0-9a-f]{16}$`)
+
+// afterStageManifestForTest is an internal white-box hook used solely by unit
+// tests to deterministically exercise pre-Renameat expiry + cleanup fault paths.
+var afterStageManifestForTest func()
 
 type DirStore struct {
 	OutDir   string
@@ -546,13 +550,16 @@ type framePair struct {
 	idTime       time.Time
 	fullName     string
 	previewName  string
+	diffName     string
 	fullBytes    int64
 	previewBytes int64
+	diffBytes    int64
 	hasFull      bool
 	hasPreview   bool
+	hasDiff      bool
 }
 
-func (p framePair) totalBytes() int64 { return p.fullBytes + p.previewBytes }
+func (p framePair) totalBytes() int64 { return p.fullBytes + p.previewBytes + p.diffBytes }
 func (p framePair) complete() bool    { return p.hasFull && p.hasPreview }
 
 // compareFramePairs enforces ONE consistent, strictly transitive total order
@@ -612,14 +619,19 @@ func (s *DirStore) scanFramePairsStrict() ([]framePair, error) {
 			p = &framePair{seriesID: sid, seq: seq, idTime: idT}
 			byKey[k] = p
 		}
-		if kind == "full" {
+		switch kind {
+		case "full":
 			p.fullName = name
 			p.fullBytes = st.Size
 			p.hasFull = true
-		} else {
+		case "preview":
 			p.previewName = name
 			p.previewBytes = st.Size
 			p.hasPreview = true
+		case "diff":
+			p.diffName = name
+			p.diffBytes = st.Size
+			p.hasDiff = true
 		}
 	}
 	out := make([]framePair, 0, len(byKey))
@@ -647,6 +659,10 @@ func canonicalFramePairNames(seriesID string, seq int64) (string, string) {
 	return fmt.Sprintf("%s-%06d-full.jpg", seriesID, seq), fmt.Sprintf("%s-%06d-preview.jpg", seriesID, seq)
 }
 
+func canonicalDiffOverlayName(seriesID string, seq int64) string {
+	return fmt.Sprintf("%s-%06d-diff.jpg", seriesID, seq)
+}
+
 func isValidSeriesState(st SeriesState) bool {
 	switch st {
 	case StateStarting, StateRunning, StateStopping, StateStopped, StateCompleted, StateError:
@@ -668,6 +684,23 @@ func validateLatestManifest(outDir string, m *LatestManifest) error {
 	wantPrev := filepath.Join(outDir, "frames", wantPrevName)
 	if m.FullPath != wantFull || m.PreviewPath != wantPrev {
 		return NewError(CodeStorageError, fmt.Sprintf("latest.json paths (%q, %q) do not match canonical pair for (%s, %d)", m.FullPath, m.PreviewPath, m.SeriesID, m.Seq), nil)
+	}
+	if m.DiffOverlayPath != "" {
+		wantDiff := filepath.Join(outDir, "frames", canonicalDiffOverlayName(m.SeriesID, m.Seq))
+		if m.DiffOverlayPath != wantDiff {
+			return NewError(CodeStorageError, fmt.Sprintf("latest.json diff_overlay_path %q does not match canonical %q", m.DiffOverlayPath, wantDiff), nil)
+		}
+	}
+	if m.DiffBBox != nil {
+		b := m.DiffBBox
+		if m.PreviewWidth <= 0 || m.PreviewWidth > MaxImageDimension || m.PreviewHeight <= 0 || m.PreviewHeight > MaxImageDimension {
+			return NewError(CodeStorageError, fmt.Sprintf("latest.json diff_bbox requires bounded positive preview dimensions, got %dx%d", m.PreviewWidth, m.PreviewHeight), nil)
+		}
+		// Overflow-safe subtraction bounds check (never b.X+b.W).
+		if b.X < 0 || b.X >= m.PreviewWidth || b.W <= 0 || b.W > m.PreviewWidth-b.X ||
+			b.Y < 0 || b.Y >= m.PreviewHeight || b.H <= 0 || b.H > m.PreviewHeight-b.Y {
+			return NewError(CodeStorageError, fmt.Sprintf("latest.json diff_bbox %+v out of preview bounds %dx%d", *b, m.PreviewWidth, m.PreviewHeight), nil)
+		}
 	}
 	return nil
 }
@@ -848,6 +881,13 @@ func (s *DirStore) Reconcile(_ RetentionConfig) error {
 					framesChanged = true
 				}
 			}
+			if p.hasDiff {
+				if removed, uErr := unlinkIfExists(s.framesFD, p.diffName); uErr != nil {
+					return uErr
+				} else if removed {
+					framesChanged = true
+				}
+			}
 		}
 	}
 	if framesChanged {
@@ -1009,48 +1049,52 @@ func checkOptionalExistingManifestLeaf(outFD int, name string) error {
 }
 
 func (s *DirStore) WriteAtomicJSON(name string, v any) error {
-	_, err := s.writeAtomicJSONCommit(name, v, time.Time{})
+	_, _, err := s.writeAtomicJSONCommit(name, v, time.Time{})
 	return err
 }
 
 // writeAtomicJSONCommit stages v in .tmp/, revalidates any non-zero deadline
-// strictly BEFORE Renameat, tracks successful Renameat independently of the
-// subsequent outFD fsync, and propagates cleanup errors.
-func (s *DirStore) writeAtomicJSONCommit(name string, v any, deadline time.Time) (renamed bool, err error) {
+// strictly BEFORE Renameat, tracks pre-rename expiry independently of temp
+// cleanup errors, tracks successful Renameat independently of outFD fsync,
+// and propagates cleanup errors.
+func (s *DirStore) writeAtomicJSONCommit(name string, v any, deadline time.Time) (renamed bool, expired bool, err error) {
 	if !s.locked {
-		return false, NewError(CodeStorageError, "WriteAtomicJSON requires series.lock", nil)
+		return false, false, NewError(CodeStorageError, "WriteAtomicJSON requires series.lock", nil)
 	}
 	if err := checkOptionalExistingManifestLeaf(s.outFD, name); err != nil {
-		return false, err
+		return false, false, err
 	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return false, NewError(CodeStorageError, fmt.Sprintf("marshal %s", name), err)
+		return false, false, NewError(CodeStorageError, fmt.Sprintf("marshal %s", name), err)
 	}
 	data = append(data, '\n')
 	if len(data) > MaxManifestJSONBytes {
-		return false, NewError(CodeStorageError, fmt.Sprintf("%s exceeds maximum JSON size (%d bytes)", name, MaxManifestJSONBytes), nil)
+		return false, false, NewError(CodeStorageError, fmt.Sprintf("%s exceeds maximum JSON size (%d bytes)", name, MaxManifestJSONBytes), nil)
 	}
 	tmpName, err := s.writeTempFile("manifest", data)
 	if err != nil {
-		return false, err
+		return false, false, err
+	}
+	if afterStageManifestForTest != nil {
+		afterStageManifestForTest()
 	}
 	// Recheck absolute deadline strictly BEFORE atomic Renameat visibility point.
 	if !deadline.IsZero() && !time.Now().Before(deadline) {
 		if _, uErr := unlinkIfExists(s.tmpFD, tmpName); uErr != nil {
-			return false, NewError(CodeStorageError, fmt.Sprintf("cleanup expired temp %s", name), uErr)
+			return false, true, NewError(CodeStorageError, fmt.Sprintf("cleanup expired temp %s", name), uErr)
 		}
-		return false, NewError(CodeCaptureTimeout, fmt.Sprintf("series duration expired before %s rename", name), nil)
+		return false, true, NewError(CodeCaptureTimeout, fmt.Sprintf("series duration expired before %s rename", name), nil)
 	}
 	if err := unix.Renameat(s.tmpFD, tmpName, s.outFD, name); err != nil {
 		_, uErr := unlinkIfExists(s.tmpFD, tmpName)
-		return false, NewError(CodeStorageError, fmt.Sprintf("renameat %s", name), errors.Join(err, uErr))
+		return false, false, NewError(CodeStorageError, fmt.Sprintf("renameat %s", name), errors.Join(err, uErr))
 	}
 	// Visible replacement succeeded; track renamed=true even if outFD fsync fails.
 	if err := unix.Fsync(s.outFD); err != nil {
-		return true, NewError(CodeStorageError, fmt.Sprintf("fsync out dir after %s", name), err)
+		return true, false, NewError(CodeStorageError, fmt.Sprintf("fsync out dir after %s", name), err)
 	}
-	return true, nil
+	return true, false, nil
 }
 
 func (s *DirStore) ReadLatest() (*LatestManifest, error) {
@@ -1084,6 +1128,7 @@ func (s *DirStore) PlanAndPublishFramePair(
 	deadline time.Time,
 	fullJPEG []byte,
 	previewJPEG []byte,
+	diffJPEG []byte,
 	meta LatestManifest,
 ) (PublishResult, error) {
 	var out PublishResult
@@ -1094,6 +1139,11 @@ func (s *DirStore) PlanAndPublishFramePair(
 		return out, NewError(CodeCaptureTimeout, "series duration expired before publication", nil)
 	}
 	fullName, previewName := canonicalFramePairNames(seriesID, seq)
+	hasDiff := len(diffJPEG) > 0
+	diffName := ""
+	if hasDiff {
+		diffName = canonicalDiffOverlayName(seriesID, seq)
+	}
 	idT, _ := ParseSeriesIDTime(seriesID)
 	adding := framePair{
 		seriesID:     seriesID,
@@ -1101,10 +1151,13 @@ func (s *DirStore) PlanAndPublishFramePair(
 		idTime:       idT,
 		fullName:     fullName,
 		previewName:  previewName,
+		diffName:     diffName,
 		fullBytes:    int64(len(fullJPEG)),
 		previewBytes: int64(len(previewJPEG)),
+		diffBytes:    int64(len(diffJPEG)),
 		hasFull:      true,
 		hasPreview:   true,
+		hasDiff:      hasDiff,
 	}
 
 	existing, err := s.scanFramePairsStrict()
@@ -1125,18 +1178,45 @@ func (s *DirStore) PlanAndPublishFramePair(
 		_, uErr := unlinkIfExists(s.tmpFD, tmpFull)
 		return out, NewError(CodeStorageError, "stage preview temp file", errors.Join(err, uErr))
 	}
+	tmpDiff := ""
+	if hasDiff {
+		tmpDiff, err = s.writeTempFile("diff", diffJPEG)
+		if err != nil {
+			_, u1 := unlinkIfExists(s.tmpFD, tmpFull)
+			_, u2 := unlinkIfExists(s.tmpFD, tmpPreview)
+			return out, NewError(CodeStorageError, "stage diff overlay temp file", errors.Join(err, u1, u2))
+		}
+	}
 
 	// Exclusive publication into frames/ via Linkat (atomically fails EEXIST, never overwrites).
 	if err := unix.Linkat(s.tmpFD, tmpFull, s.framesFD, fullName, 0); err != nil {
 		_, u1 := unlinkIfExists(s.tmpFD, tmpFull)
 		_, u2 := unlinkIfExists(s.tmpFD, tmpPreview)
-		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", fullName), errors.Join(err, u1, u2))
+		var u3 error
+		if hasDiff {
+			_, u3 = unlinkIfExists(s.tmpFD, tmpDiff)
+		}
+		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", fullName), errors.Join(err, u1, u2, u3))
 	}
 	if err := unix.Linkat(s.tmpFD, tmpPreview, s.framesFD, previewName, 0); err != nil {
 		_, uf := unlinkIfExists(s.framesFD, fullName)
 		_, u1 := unlinkIfExists(s.tmpFD, tmpFull)
 		_, u2 := unlinkIfExists(s.tmpFD, tmpPreview)
-		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", previewName), errors.Join(err, uf, u1, u2))
+		var u3 error
+		if hasDiff {
+			_, u3 = unlinkIfExists(s.tmpFD, tmpDiff)
+		}
+		return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", previewName), errors.Join(err, uf, u1, u2, u3))
+	}
+	if hasDiff {
+		if err := unix.Linkat(s.tmpFD, tmpDiff, s.framesFD, diffName, 0); err != nil {
+			_, uf := unlinkIfExists(s.framesFD, fullName)
+			_, up := unlinkIfExists(s.framesFD, previewName)
+			_, u1 := unlinkIfExists(s.tmpFD, tmpFull)
+			_, u2 := unlinkIfExists(s.tmpFD, tmpPreview)
+			_, u3 := unlinkIfExists(s.tmpFD, tmpDiff)
+			return out, NewError(CodeStorageError, fmt.Sprintf("exclusive linkat %s", diffName), errors.Join(err, uf, up, u1, u2, u3))
+		}
 	}
 	if _, err := unlinkIfExists(s.tmpFD, tmpFull); err != nil {
 		return out, err
@@ -1144,8 +1224,17 @@ func (s *DirStore) PlanAndPublishFramePair(
 	if _, err := unlinkIfExists(s.tmpFD, tmpPreview); err != nil {
 		return out, err
 	}
-	// Verify final Nlink==1 custody on both published frame files before committing latest.json.
-	for _, fname := range []string{fullName, previewName} {
+	if hasDiff {
+		if _, err := unlinkIfExists(s.tmpFD, tmpDiff); err != nil {
+			return out, err
+		}
+	}
+	// Verify final Nlink==1 custody on all published frame files strictly BEFORE committing latest.json.
+	checkNames := []string{fullName, previewName}
+	if hasDiff {
+		checkNames = append(checkNames, diffName)
+	}
+	for _, fname := range checkNames {
 		var st unix.Stat_t
 		if err := unix.Fstatat(s.framesFD, fname, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return out, NewError(CodeStorageError, fmt.Sprintf("fstatat published %s", fname), err)
@@ -1158,11 +1247,20 @@ func (s *DirStore) PlanAndPublishFramePair(
 		return out, NewError(CodeStorageError, "fsync frames dir", err)
 	}
 
-	rollbackExpiredPair := func() error {
+	rollbackExpiredPair := func(priorErr error) error {
 		_, uf := unlinkIfExists(s.framesFD, fullName)
 		_, up := unlinkIfExists(s.framesFD, previewName)
+		var ud error
+		if hasDiff {
+			_, ud = unlinkIfExists(s.framesFD, diffName)
+		}
 		fsErr := unix.Fsync(s.framesFD)
-		if rbErr := errors.Join(uf, up, fsErr); rbErr != nil {
+		rbErr := errors.Join(uf, up, ud, fsErr)
+		if priorErr != nil && ErrorCodeOf(priorErr) != CodeCaptureTimeout {
+			// Preserve & prioritize prior storage failure joined with any rollback error.
+			return NewError(CodeStorageError, priorErr.Error(), errors.Join(priorErr, rbErr))
+		}
+		if rbErr != nil {
 			// Prioritize storage failure over ordinary expiry so supervisor never exits 0.
 			return NewError(CodeStorageError, "rollback after deadline expiry failed", rbErr)
 		}
@@ -1171,7 +1269,7 @@ func (s *DirStore) PlanAndPublishFramePair(
 
 	// Revalidate deadline strictly BEFORE staging & renaming latest.json.
 	if !deadline.IsZero() && !time.Now().Before(deadline) {
-		return out, rollbackExpiredPair()
+		return out, rollbackExpiredPair(nil)
 	}
 
 	meta.Schema = SchemaLatest
@@ -1182,28 +1280,36 @@ func (s *DirStore) PlanAndPublishFramePair(
 	meta.PreviewPath = filepath.Join(s.OutDir, "frames", previewName)
 	meta.FullBytes = int64(len(fullJPEG))
 	meta.PreviewBytes = int64(len(previewJPEG))
+	if hasDiff {
+		meta.DiffOverlayPath = filepath.Join(s.OutDir, "frames", diffName)
+		meta.DiffOverlayBytes = int64(len(diffJPEG))
+	} else {
+		meta.DiffOverlayPath = ""
+		meta.DiffOverlayBytes = 0
+	}
 	meta.RetainedMinSeq = plan.retainedMinSeq
 	meta.RetainedCount = plan.retainedCount
 	meta.RetainedBytes = plan.retainedBytes
 	meta.RetentionWarning = plan.warning
 
-	// Publish latest.json LAST after frame pair is durable on disk; writeAtomicJSONCommit
-	// rechecks deadline strictly before Renameat and reports renamed=true immediately on
-	// successful Renameat even if outFD fsync subsequently fails.
-	renamed, commitErr := s.writeAtomicJSONCommit("latest.json", meta, deadline)
+	// Publish latest.json LAST after all frame siblings are durable on disk;
+	// writeAtomicJSONCommit tracks pre-rename expiry independently of cleanup
+	// errors and reports renamed=true immediately on successful Renameat.
+	renamed, expired, commitErr := s.writeAtomicJSONCommit("latest.json", meta, deadline)
 	if renamed {
 		out.Committed = true
 		out.Latest = meta
 		out.Warning = plan.warning
 	}
 	if commitErr != nil {
-		if !renamed && ErrorCodeOf(commitErr) == CodeCaptureTimeout {
-			return out, rollbackExpiredPair()
+		if !renamed && expired {
+			return out, rollbackExpiredPair(commitErr)
 		}
 		return out, commitErr
 	}
 
-	// Idempotently prune oldest excess pairs after latest.json commits, accounting only for completed deletions.
+	// Ordered, idempotent sibling deletion of oldest excess sets after latest.json commits,
+	// accounting only for completed deletions.
 	if len(plan.toDelete) > 0 {
 		for _, del := range plan.toDelete {
 			r1, uErr := unlinkIfExists(s.framesFD, del.fullName)
@@ -1214,7 +1320,14 @@ func (s *DirStore) PlanAndPublishFramePair(
 			if uErr != nil {
 				return out, uErr
 			}
-			if r1 || r2 {
+			r3 := false
+			if del.hasDiff {
+				r3, uErr = unlinkIfExists(s.framesFD, del.diffName)
+				if uErr != nil {
+					return out, uErr
+				}
+			}
+			if r1 || r2 || r3 {
 				out.Pruned++
 			}
 		}

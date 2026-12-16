@@ -267,8 +267,9 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 	bindCommonCaptureFlags(fs, &cfg.Capture)
 	fs.DurationVar(&cfg.Interval, "interval", cameracapture.DefaultInterval, "capture interval (>= 1s)")
 	fs.DurationVar(&cfg.Duration, "duration", cameracapture.DefaultDuration, "bounded series duration (0 < duration <= 24h)")
-	fs.Float64Var(&cfg.Diff.MinDiff, "min-diff", cameracapture.DefaultMinDiff, "static diff threshold (0.0 disables filtering)")
+	fs.Float64Var(&cfg.Diff.MinDiff, "min-diff", cameracapture.DefaultMinDiff, "required static diff threshold in [0.0, 1.0] (0 disables diff filtering)")
 	fs.DurationVar(&cfg.Diff.MaxSkipInterval, "max-skip-interval", cameracapture.DefaultMaxSkipInterval, "maximum interval without emitting when --min-diff > 0")
+	fs.BoolVar(&cfg.Diff.DiffOverlay, "diff-overlay", false, "render sibling -diff.jpg highlighting changed 8x8 tiles (requires --min-diff > 0)")
 	fs.StringVar(&cfg.Hook.Path, "on-frame", "", "clean absolute path to frame event hook executable")
 	var hookArgs stringSliceFlag
 	fs.Var(&hookArgs, "on-frame-arg", "literal argument passed to --on-frame executable (repeatable)")
@@ -281,6 +282,9 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series start takes no positional arguments", nil))
 	}
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "min-diff" {
+			cfg.Diff.MinDiffSet = true
+		}
 		if f.Name == "max-skip-interval" {
 			cfg.Diff.MaxSkipIntervalSet = true
 		}
@@ -395,5 +399,5 @@ func runSupervise(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "invalid internal supervisor descriptors")
 		return 2
 	}
-	return cameracapture.RunSupervisor(*readyFD, *cfgFD)
+	return cameracapture.RunSupervisorWithStderr(*readyFD, *cfgFD, stderr)
 }

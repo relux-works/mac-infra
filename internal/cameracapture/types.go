@@ -50,6 +50,14 @@ const (
 	MaxDarwinSunPath   = 104 // darwin sockaddr_un.sun_path including NUL
 
 	RetentionWarningMinRetainExceedsMaxBytes = "min_retain_exceeds_max_bytes"
+
+	DiffWarningDimensionMismatch   = "diff_dimension_mismatch"
+	DiffWarningEvalFailed          = "diff_eval_failed"
+	DiffWarningOverlayRenderFailed = "diff_overlay_render_failed"
+
+	// Static tile dimming factor for --diff-overlay: 85/256 = 33.203125% (in [30%, 35%]).
+	DiffOverlayDimFactorNum = 85
+	DiffOverlayDimFactorDen = 256
 )
 
 type Code string
@@ -220,10 +228,19 @@ type HookConfig struct {
 	TimeoutSet bool          `json:"timeout_set,omitempty"`
 }
 
+type DiffBBox struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	W int `json:"w"`
+	H int `json:"h"`
+}
+
 type DiffConfig struct {
-	MinDiff             float64       `json:"min_diff"`
-	MaxSkipInterval     time.Duration `json:"max_skip_interval"`
-	MaxSkipIntervalSet  bool          `json:"max_skip_interval_set"`
+	MinDiff            float64       `json:"min_diff"`
+	MinDiffSet         bool          `json:"min_diff_set"`
+	MaxSkipInterval    time.Duration `json:"max_skip_interval"`
+	MaxSkipIntervalSet bool          `json:"max_skip_interval_set"`
+	DiffOverlay        bool          `json:"diff_overlay"`
 }
 
 type SeriesConfig struct {
@@ -243,47 +260,54 @@ type StopConfig struct {
 }
 
 type FrameEvent struct {
-	Schema        string  `json:"schema"`
-	SeriesID      string  `json:"series_id"`
-	Seq           int64   `json:"seq"`
-	TS            string  `json:"ts"`
-	FullPath      string  `json:"full_path"`
-	PreviewPath   string  `json:"preview_path"`
-	Device        string  `json:"device"`
-	Changed       bool    `json:"changed"`
-	DiffScore     float64 `json:"diff_score"`
-	Width         int     `json:"width"`
-	Height        int     `json:"height"`
-	PreviewWidth  int     `json:"preview_width"`
-	PreviewHeight int     `json:"preview_height"`
+	Schema          string    `json:"schema"`
+	SeriesID        string    `json:"series_id"`
+	Seq             int64     `json:"seq"`
+	TS              string    `json:"ts"`
+	FullPath        string    `json:"full_path"`
+	PreviewPath     string    `json:"preview_path"`
+	DiffOverlayPath string    `json:"diff_overlay_path,omitempty"`
+	Device          string    `json:"device"`
+	Changed         bool      `json:"changed"`
+	DiffScore       float64   `json:"diff_score"`
+	DiffBBox        *DiffBBox `json:"diff_bbox,omitempty"`
+	DiffWarning     string    `json:"diff_warning,omitempty"`
+	Width           int       `json:"width"`
+	Height          int       `json:"height"`
+	PreviewWidth    int       `json:"preview_width"`
+	PreviewHeight   int       `json:"preview_height"`
 }
 
 type LatestManifest struct {
-	Schema           string  `json:"schema"`
-	SeriesID         string  `json:"series_id"`
-	Seq              int64   `json:"seq"`
-	TS               string  `json:"ts"`
-	FullPath         string  `json:"full_path"`
-	PreviewPath      string  `json:"preview_path"`
-	FullBytes        int64   `json:"full_bytes"`
-	PreviewBytes     int64   `json:"preview_bytes"`
-	Device           string  `json:"device"`
-	DeviceIndex      int     `json:"device_index"`
-	Width            int     `json:"width"`
-	Height           int     `json:"height"`
-	PreviewWidth     int     `json:"preview_width"`
-	PreviewHeight    int     `json:"preview_height"`
-	PixelFormat      string  `json:"pixel_format,omitempty"`
-	Changed          bool    `json:"changed"`
-	DiffScore        float64 `json:"diff_score"`
-	GlobalMAD        float64 `json:"global_mad"`
-	MaxTileDelta     float64 `json:"max_tile_delta"`
-	ForcedConfirm    bool    `json:"forced_confirm"`
-	ForcedMaxSkip    bool    `json:"forced_max_skip"`
-	RetainedMinSeq   int64   `json:"retained_min_seq"`
-	RetainedCount    int     `json:"retained_count"`
-	RetainedBytes    int64   `json:"retained_bytes"`
-	RetentionWarning string  `json:"retention_warning,omitempty"`
+	Schema           string    `json:"schema"`
+	SeriesID         string    `json:"series_id"`
+	Seq              int64     `json:"seq"`
+	TS               string    `json:"ts"`
+	FullPath         string    `json:"full_path"`
+	PreviewPath      string    `json:"preview_path"`
+	DiffOverlayPath  string    `json:"diff_overlay_path,omitempty"`
+	FullBytes        int64     `json:"full_bytes"`
+	PreviewBytes     int64     `json:"preview_bytes"`
+	DiffOverlayBytes int64     `json:"diff_overlay_bytes,omitempty"`
+	Device           string    `json:"device"`
+	DeviceIndex      int       `json:"device_index"`
+	Width            int       `json:"width"`
+	Height           int       `json:"height"`
+	PreviewWidth     int       `json:"preview_width"`
+	PreviewHeight    int       `json:"preview_height"`
+	PixelFormat      string    `json:"pixel_format,omitempty"`
+	Changed          bool      `json:"changed"`
+	DiffScore        float64   `json:"diff_score"`
+	GlobalMAD        float64   `json:"global_mad"`
+	MaxTileDelta     float64   `json:"max_tile_delta"`
+	DiffBBox         *DiffBBox `json:"diff_bbox,omitempty"`
+	DiffWarning      string    `json:"diff_warning,omitempty"`
+	ForcedConfirm    bool      `json:"forced_confirm"`
+	ForcedMaxSkip    bool      `json:"forced_max_skip"`
+	RetainedMinSeq   int64     `json:"retained_min_seq"`
+	RetainedCount    int       `json:"retained_count"`
+	RetainedBytes    int64     `json:"retained_bytes"`
+	RetentionWarning string    `json:"retention_warning,omitempty"`
 }
 
 type SeriesManifest struct {
@@ -301,6 +325,7 @@ type SeriesManifest struct {
 	WarmupFrames         int          `json:"warmup_frames"`
 	MinDiff              float64      `json:"min_diff"`
 	MaxSkipIntervalMS    int64        `json:"max_skip_interval_ms"`
+	DiffOverlay          bool         `json:"diff_overlay"`
 	MaxFrames            int          `json:"max_frames"`
 	MaxBytes             int64        `json:"max_bytes"`
 	MinRetain            int          `json:"min_retain"`
@@ -315,8 +340,10 @@ type SeriesManifest struct {
 	HookFailures         int64        `json:"hook_failures"`
 	RetentionPruned      int64        `json:"retention_pruned"`
 	RetentionWarnings    int64        `json:"retention_warnings"`
+	DiffWarnings         int64        `json:"diff_warnings"`
 	LastSeq              int64        `json:"last_seq"`
 	LastRetentionWarning string       `json:"last_retention_warning"`
+	LastDiffWarning      string       `json:"last_diff_warning"`
 	LastErrorCode        Code         `json:"last_error_code"`
 	LastError            string       `json:"last_error"`
 }
@@ -370,7 +397,7 @@ var (
 	sizePattern        = regexp.MustCompile(`^([0-9]{2,5})x([0-9]{2,5})$`)
 	pixelFormatPattern = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 	seriesIDPattern    = regexp.MustCompile(`^(s|snap)-([0-9]{8}T[0-9]{6}(?:[0-9]{6})?Z)-([0-9a-f]{16})$`)
-	frameFilePattern   = regexp.MustCompile(`^((?:s|snap)-[0-9]{8}T[0-9]{6}(?:[0-9]{6})?Z-[0-9a-f]{16})-([0-9]{6,})-(full|preview)\.jpg$`)
+	frameFilePattern   = regexp.MustCompile(`^((?:s|snap)-[0-9]{8}T[0-9]{6}(?:[0-9]{6})?Z-[0-9a-f]{16})-([0-9]{6,})-(full|preview|diff)\.jpg$`)
 )
 
 func GenerateID(prefix string, now time.Time) (string, error) {
@@ -551,8 +578,14 @@ func ValidateSeriesConfig(c *SeriesConfig) error {
 	if c.Duration <= 0 || c.Duration > MaxDuration {
 		return NewError(CodeInvalidArgs, "--duration must be in (0, 24h]", nil)
 	}
+	if !c.Diff.MinDiffSet {
+		return NewError(CodeInvalidArgs, "--min-diff is required on series start (pass 0 to disable diff filtering)", nil)
+	}
 	if math.IsNaN(c.Diff.MinDiff) || math.IsInf(c.Diff.MinDiff, 0) || c.Diff.MinDiff < 0 || c.Diff.MinDiff > 1.0 {
 		return NewError(CodeInvalidArgs, "--min-diff must be finite in [0.0, 1.0]", nil)
+	}
+	if c.Diff.DiffOverlay && c.Diff.MinDiff == 0 {
+		return NewError(CodeInvalidArgs, "--diff-overlay requires --min-diff > 0", nil)
 	}
 	if c.Diff.MinDiff > 0 {
 		if c.Duration < c.Interval {

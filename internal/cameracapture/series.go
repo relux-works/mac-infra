@@ -64,6 +64,7 @@ func Snap(ctx context.Context, cfg CaptureConfig) (LatestManifest, error) {
 		time.Time{},
 		frame.FullJPEG,
 		frame.PreviewJPEG,
+		nil,
 		LatestManifest{
 			Device:        dev.Name,
 			DeviceIndex:   dev.Index,
@@ -448,6 +449,13 @@ func waitProcExitStatus(kq int, pid int, grace time.Duration) (procWaitState, er
 
 // RunSupervisor is the entrypoint for the detached `_supervise` child process.
 func RunSupervisor(readinessFD, configFD int) int {
+	return RunSupervisorWithStderr(readinessFD, configFD, os.Stderr)
+}
+
+// RunSupervisorWithStderr runs the detached `_supervise` child process with an
+// explicit non-fatal warning writer (detached `_supervise` redirects stderr to
+// /dev/null per MB-CAM-008, while manifests and hook events carry durable warning fields).
+func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 	unix.CloseOnExec(readinessFD)
 	unix.CloseOnExec(configFD)
 
@@ -519,6 +527,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 		seriesID:  seriesID,
 		startMono: startMono,
 		deadline:  deadlineMono,
+		warnOut:   warnOut,
 		manifest: SeriesManifest{
 			Schema:            SchemaSeries,
 			SeriesID:          seriesID,
@@ -532,6 +541,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 			WarmupFrames:      cfg.Capture.WarmupFrames,
 			MinDiff:           cfg.Diff.MinDiff,
 			MaxSkipIntervalMS: cfg.Diff.MaxSkipInterval.Milliseconds(),
+			DiffOverlay:       cfg.Diff.DiffOverlay,
 			MaxFrames:         cfg.Capture.Retention.MaxFrames,
 			MaxBytes:          cfg.Capture.Retention.MaxBytes,
 			MinRetain:         cfg.Capture.Retention.MinRetain,
@@ -667,6 +677,9 @@ func RunSupervisor(readinessFD, configFD int) int {
 	} else {
 		firstNow := time.Now()
 		firstDec := tracker.Evaluate(firstFrame.PreviewImage, firstNow)
+		if firstDec.Warning != "" {
+			sup.logDiffWarning(1, firstDec.Warning, firstDec.WarningDetail)
+		}
 		pub1, pErr := store.PlanAndPublishFramePair(
 			cfg.Capture.Retention,
 			seriesID,
@@ -675,6 +688,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 			deadlineMono,
 			firstFrame.FullJPEG,
 			firstFrame.PreviewJPEG,
+			nil,
 			LatestManifest{
 				Device:        dev.Name,
 				DeviceIndex:   dev.Index,
@@ -687,6 +701,7 @@ func RunSupervisor(readinessFD, configFD int) int {
 				DiffScore:     firstDec.DiffScore,
 				GlobalMAD:     firstDec.GlobalMAD,
 				MaxTileDelta:  firstDec.MaxTileDelta,
+				DiffWarning:   firstDec.Warning,
 				ForcedConfirm: firstDec.ForcedConfirm,
 				ForcedMaxSkip: firstDec.ForcedMaxSkip,
 			},
@@ -833,7 +848,24 @@ func RunSupervisor(readinessFD, configFD int) int {
 			continue
 		}
 
-		// Serialize expiry check, diff evaluation, publication, manifest commit, and enqueue.
+		// Evaluate diff and optional pure-Go diff overlay BEFORE acquiring pubMu so
+		// control.sock stop never blocks behind CPU encoding; recheck stopping &
+		// deadline strictly under pubMu before any publication, tracker commit, or hook.
+		capNow := time.Now()
+		dec := tracker.Evaluate(frame.PreviewImage, capNow)
+		var diffJPEG []byte
+		if dec.Emit && dec.Warning == "" && cfg.Diff.DiffOverlay && dec.HasChangedTiles() {
+			var ovErr error
+			diffJPEG, ovErr = EncodeDiffOverlayJPEG(frame.PreviewImage, dec.TileMask, cfg.Capture.JPEGQuality)
+			if ovErr != nil {
+				// Fail-open on overlay render/encode error: preserve DiffBBox, omit overlay path.
+				dec.Warning = DiffWarningOverlayRenderFailed
+				dec.WarningDetail = ovErr.Error()
+				diffJPEG = nil
+			}
+		}
+
+		// Serialize stopping/expiry recheck, publication, tracker commit, manifest commit, and enqueue.
 		fatalBreak := false
 		sup.pubMu.Lock()
 		if sup.isStopping() {
@@ -841,68 +873,70 @@ func RunSupervisor(readinessFD, configFD int) int {
 		} else if !time.Now().Before(deadlineMono) {
 			sup.requestStopLocked(StateCompleted, "", "")
 			fatalBreak = true
+		} else if !dec.Emit {
+			sup.recordStaticSkip()
+			if err := sup.commitManifest(); err != nil {
+				sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
+				fatalBreak = true
+			}
 		} else {
-			capNow := time.Now()
-			dec := tracker.Evaluate(frame.PreviewImage, capNow)
-			if !dec.Emit {
-				sup.recordStaticSkip()
-				if err := sup.commitManifest(); err != nil {
-					sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
-					fatalBreak = true
-				}
-			} else {
-				pub, pubErr := store.PlanAndPublishFramePair(
-					cfg.Capture.Retention,
-					seriesID,
-					nextSeq,
-					capNow,
-					deadlineMono,
-					frame.FullJPEG,
-					frame.PreviewJPEG,
-					LatestManifest{
-						Device:        curDev.Name,
-						DeviceIndex:   curDev.Index,
-						Width:         frame.Width,
-						Height:        frame.Height,
-						PreviewWidth:  frame.PreviewWidth,
-						PreviewHeight: frame.PreviewHeight,
-						PixelFormat:   frame.PixelFormat,
-						Changed:       dec.Changed,
-						DiffScore:     dec.DiffScore,
-						GlobalMAD:     dec.GlobalMAD,
-						MaxTileDelta:  dec.MaxTileDelta,
-						ForcedConfirm: dec.ForcedConfirm,
-						ForcedMaxSkip: dec.ForcedMaxSkip,
-					},
-				)
-				if pubErr != nil {
-					if pub.Committed {
-						tracker.CommitEmitted(frame.PreviewImage, dec, capNow)
-						sup.recordEmitted(nextSeq, pub)
-						nextSeq++
-					}
-					if ErrorCodeOf(pubErr) == CodeCaptureTimeout && !time.Now().Before(deadlineMono) {
-						sup.requestStopLocked(StateCompleted, "", "")
-					} else {
-						sup.requestStopLocked(StateError, ErrorCodeOf(pubErr), pubErr.Error())
-					}
-					fatalBreak = true
-				} else {
+			if dec.Warning != "" {
+				sup.logDiffWarning(nextSeq, dec.Warning, dec.WarningDetail)
+			}
+			pub, pubErr := store.PlanAndPublishFramePair(
+				cfg.Capture.Retention,
+				seriesID,
+				nextSeq,
+				capNow,
+				deadlineMono,
+				frame.FullJPEG,
+				frame.PreviewJPEG,
+				diffJPEG,
+				LatestManifest{
+					Device:        curDev.Name,
+					DeviceIndex:   curDev.Index,
+					Width:         frame.Width,
+					Height:        frame.Height,
+					PreviewWidth:  frame.PreviewWidth,
+					PreviewHeight: frame.PreviewHeight,
+					PixelFormat:   frame.PixelFormat,
+					Changed:       dec.Changed,
+					DiffScore:     dec.DiffScore,
+					GlobalMAD:     dec.GlobalMAD,
+					MaxTileDelta:  dec.MaxTileDelta,
+					DiffBBox:      dec.DiffBBox,
+					DiffWarning:   dec.Warning,
+					ForcedConfirm: dec.ForcedConfirm,
+					ForcedMaxSkip: dec.ForcedMaxSkip,
+				},
+			)
+			if pubErr != nil {
+				if pub.Committed {
 					tracker.CommitEmitted(frame.PreviewImage, dec, capNow)
 					sup.recordEmitted(nextSeq, pub)
 					nextSeq++
-					if err := sup.commitManifest(); err != nil {
-						sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
-						fatalBreak = true
-					} else if time.Now().Before(deadlineMono) {
-						if hErr := sup.enqueueHookLocked(frameEventFromLatest(pub.Latest)); hErr != nil {
-							sup.requestStopLocked(StateError, ErrorCodeOf(hErr), hErr.Error())
-							fatalBreak = true
-						}
-					} else {
-						sup.requestStopLocked(StateCompleted, "", "")
+				}
+				if ErrorCodeOf(pubErr) == CodeCaptureTimeout && !time.Now().Before(deadlineMono) {
+					sup.requestStopLocked(StateCompleted, "", "")
+				} else {
+					sup.requestStopLocked(StateError, ErrorCodeOf(pubErr), pubErr.Error())
+				}
+				fatalBreak = true
+			} else {
+				tracker.CommitEmitted(frame.PreviewImage, dec, capNow)
+				sup.recordEmitted(nextSeq, pub)
+				nextSeq++
+				if err := sup.commitManifest(); err != nil {
+					sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
+					fatalBreak = true
+				} else if time.Now().Before(deadlineMono) {
+					if hErr := sup.enqueueHookLocked(frameEventFromLatest(pub.Latest)); hErr != nil {
+						sup.requestStopLocked(StateError, ErrorCodeOf(hErr), hErr.Error())
 						fatalBreak = true
 					}
+				} else {
+					sup.requestStopLocked(StateCompleted, "", "")
+					fatalBreak = true
 				}
 			}
 		}
@@ -921,6 +955,7 @@ type supervisor struct {
 	seriesID  string
 	startMono time.Time
 	deadline  time.Time
+	warnOut   io.Writer
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
@@ -943,21 +978,36 @@ type supervisor struct {
 }
 
 func frameEventFromLatest(m LatestManifest) FrameEvent {
-	return FrameEvent{
-		Schema:        SchemaFrame,
-		SeriesID:      m.SeriesID,
-		Seq:           m.Seq,
-		TS:            m.TS,
-		FullPath:      m.FullPath,
-		PreviewPath:   m.PreviewPath,
-		Device:        m.Device,
-		Changed:       m.Changed,
-		DiffScore:     m.DiffScore,
-		Width:         m.Width,
-		Height:        m.Height,
-		PreviewWidth:  m.PreviewWidth,
-		PreviewHeight: m.PreviewHeight,
+	var bboxCopy *DiffBBox
+	if m.DiffBBox != nil {
+		b := *m.DiffBBox
+		bboxCopy = &b
 	}
+	return FrameEvent{
+		Schema:          SchemaFrame,
+		SeriesID:        m.SeriesID,
+		Seq:             m.Seq,
+		TS:              m.TS,
+		FullPath:        m.FullPath,
+		PreviewPath:     m.PreviewPath,
+		DiffOverlayPath: m.DiffOverlayPath,
+		Device:          m.Device,
+		Changed:         m.Changed,
+		DiffScore:       m.DiffScore,
+		DiffBBox:        bboxCopy,
+		DiffWarning:     m.DiffWarning,
+		Width:           m.Width,
+		Height:          m.Height,
+		PreviewWidth:    m.PreviewWidth,
+		PreviewHeight:   m.PreviewHeight,
+	}
+}
+
+func (s *supervisor) logDiffWarning(seq int64, code, detail string) {
+	if s.warnOut == nil || code == "" {
+		return
+	}
+	_, _ = fmt.Fprintf(s.warnOut, "mac-camera-capture: warning: series_id=%s seq=%d code=%s detail=%s\n", s.seriesID, seq, code, detail)
 }
 
 func terminalPriority(s SeriesState) int {
@@ -1067,6 +1117,10 @@ func (s *supervisor) markRunningLocked(pub PublishResult) {
 		s.manifest.RetentionWarnings++
 		s.manifest.LastRetentionWarning = pub.Warning
 	}
+	if pub.Latest.DiffWarning != "" {
+		s.manifest.DiffWarnings++
+		s.manifest.LastDiffWarning = pub.Latest.DiffWarning
+	}
 	s.manifest.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 }
 
@@ -1080,6 +1134,10 @@ func (s *supervisor) recordEmitted(seq int64, pub PublishResult) {
 	if pub.Warning != "" {
 		s.manifest.RetentionWarnings++
 		s.manifest.LastRetentionWarning = pub.Warning
+	}
+	if pub.Latest.DiffWarning != "" {
+		s.manifest.DiffWarnings++
+		s.manifest.LastDiffWarning = pub.Latest.DiffWarning
 	}
 	s.manifest.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 }

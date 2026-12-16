@@ -3,9 +3,11 @@
 package cameracapture
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -181,7 +183,7 @@ func TestAtomicFramePairAndLatestLast(t *testing.T) {
 	full := encodeJPEG(t, makeSolidImage(64, 48, color.RGBA{R: 120, G: 80, B: 40, A: 255}), 85)
 	prev := encodeJPEG(t, makeSolidImage(32, 24, color.RGBA{R: 120, G: 80, B: 40, A: 255}), 85)
 	sid, _ := GenerateID("s", time.Now().UTC())
-	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, full, prev, LatestManifest{Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24})
+	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, full, prev, nil, LatestManifest{Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24})
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -219,15 +221,15 @@ func TestImmutableExclusiveCrossSeriesFilenames(t *testing.T) {
 	if sid1 == sid2 {
 		t.Fatal("generated colliding series IDs")
 	}
-	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatal(err)
 	}
 	// Attempting to republish identical (sid1, 1) must fail closed via exclusive Linkat (EEXIST).
-	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err == nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid1, 1, now, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"}); err == nil {
 		t.Fatal("expected exclusive Linkat EEXIST refusal on duplicate (series_id, seq)")
 	}
 	// Distinct sid2 with seq=1 succeeds without overwriting sid1.
-	if _, err := store.PlanAndPublishFramePair(ret, sid2, 1, now.Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid2, 1, now.Add(time.Second), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatalf("sid2 publish failed: %v", err)
 	}
 }
@@ -249,7 +251,7 @@ func TestReconcileOrphansAndHalfPairsUnderLock(t *testing.T) {
 	sid := "s-20261216T100000Z-0123456789abcdef"
 
 	// Publish committed seq=1.
-	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, t0, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, t0, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,11 +326,11 @@ func TestReconcilePreservesFramesOnCorruptLatestJSON(t *testing.T) {
 	}
 	jpg := encodeJPEG(t, makeSolidImage(32, 32, color.RGBA{R: 70, G: 80, B: 90, A: 255}), 85)
 	sid := "s-20261216T100000Z-0123456789abcdef"
-	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p2, err := store.PlanAndPublishFramePair(ret, sid, 2, time.Now().UTC().Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	p2, err := store.PlanAndPublishFramePair(ret, sid, 2, time.Now().UTC().Add(time.Second), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,11 +413,11 @@ func TestReconcileNonDestructiveAcrossSeriesAndIdempotentPrune(t *testing.T) {
 	tC := time.Date(2026, 12, 16, 10, 0, 2, 0, time.UTC)
 
 	// Series A commits seq 1 and seq 2, with stale series.json.last_seq=1.
-	pA1, err := store.PlanAndPublishFramePair(ret, sidA, 1, tA, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pA1, err := store.PlanAndPublishFramePair(ret, sidA, 1, tA, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pA2, err := store.PlanAndPublishFramePair(ret, sidA, 2, tA.Add(time.Millisecond), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pA2, err := store.PlanAndPublishFramePair(ret, sidA, 2, tA.Add(time.Millisecond), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +430,7 @@ func TestReconcileNonDestructiveAcrossSeriesAndIdempotentPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Later Snap B commits latest.json -> B:1.
-	pB1, err := store.PlanAndPublishFramePair(ret, sidB, 1, tB, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pB1, err := store.PlanAndPublishFramePair(ret, sidB, 1, tB, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +447,7 @@ func TestReconcileNonDestructiveAcrossSeriesAndIdempotentPrune(t *testing.T) {
 	// Next publish under max_frames=min_retain=1 MUST idempotently prune ALL older excess pairs
 	// (A:1, A:2, B:1) and leave ONLY C:1 cleanly!
 	retOne := RetentionConfig{MaxFrames: 1, MaxBytes: 1 << 20, MinRetain: 1}
-	pC1, err := store.PlanAndPublishFramePair(retOne, sidC, 1, tC, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pC1, err := store.PlanAndPublishFramePair(retOne, sidC, 1, tC, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatalf("publish under max_frames=min_retain=1: %v", err)
 	}
@@ -588,15 +590,15 @@ func TestRetentionPrunesOldestChronologicallyAcrossSeries(t *testing.T) {
 	tNew := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 
 	// Older series with high seq=99, then newer series with seq=1 and seq=2.
-	pOld, err := store.PlanAndPublishFramePair(ret, oldSID, 99, tOld, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pOld, err := store.PlanAndPublishFramePair(ret, oldSID, 99, tOld, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pNew1, err := store.PlanAndPublishFramePair(ret, newSID, 1, tNew, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pNew1, err := store.PlanAndPublishFramePair(ret, newSID, 1, tNew, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pNew2, err := store.PlanAndPublishFramePair(ret, newSID, 2, tNew.Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	pNew2, err := store.PlanAndPublishFramePair(ret, newSID, 2, tNew.Add(time.Second), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +635,7 @@ func TestRetentionMinRetainPrecedenceWarns(t *testing.T) {
 	var last PublishResult
 	for seq := int64(1); seq <= 4; seq++ {
 		var err error
-		last, err = store.PlanAndPublishFramePair(ret, sid, seq, now.Add(time.Duration(seq)*time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+		last, err = store.PlanAndPublishFramePair(ret, sid, seq, now.Add(time.Duration(seq)*time.Second), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 		if err != nil {
 			t.Fatalf("seq %d: %v", seq, err)
 		}
@@ -689,7 +691,7 @@ func TestStrictMaxBytesRefusesBeforePublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid := "s-20261216T100000Z-0000000000000004"
-	_, err = store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	_, err = store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if ErrorCodeOf(err) != CodeMaxBytesExceeded || ExitCodeOf(err) != 1 {
 		t.Fatalf("strict overflow got %v, want max_bytes_exceeded/1", err)
 	}
@@ -714,14 +716,14 @@ func TestReaderDetectsStalePrunedFrameRelativeToSeries(t *testing.T) {
 	jpg := encodeJPEG(t, makeSolidImage(32, 32, color.RGBA{R: 50, G: 50, B: 50, A: 255}), 85)
 	sid := "s-20261216T100000Z-0000000000000005"
 	now := time.Now().UTC()
-	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, now, time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"})
+	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, now, time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PlanAndPublishFramePair(ret, sid, 2, now.Add(time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid, 2, now.Add(time.Second), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PlanAndPublishFramePair(ret, sid, 3, now.Add(2*time.Second), time.Time{}, jpg, jpg, LatestManifest{Device: "Cam"}); err != nil {
+	if _, err := store.PlanAndPublishFramePair(ret, sid, 3, now.Add(2*time.Second), time.Time{}, jpg, jpg, nil, LatestManifest{Device: "Cam"}); err != nil {
 		t.Fatal(err)
 	}
 	// Reader holding seq=1 path observes ENOENT and re-reads latest.json showing retained_min_seq=2 for sid.
@@ -734,5 +736,270 @@ func TestReaderDetectsStalePrunedFrameRelativeToSeries(t *testing.T) {
 	}
 	if latest.SeriesID != sid || latest.RetainedMinSeq != 2 || p1.Latest.Seq >= latest.RetainedMinSeq {
 		t.Fatalf("expected stale detection via retained_min_seq=2 for %s, got %+v", sid, latest)
+	}
+}
+
+func TestDiffOverlayAtomicPublishRetentionPruningAndReconcile(t *testing.T) {
+	base := shortTempDir(t)
+	outDir := filepath.Join(base, "diff-storage")
+	store, err := OpenRootAndLock(outDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ret := RetentionConfig{MaxFrames: 2, MaxBytes: 1 << 20, MinRetain: 1}
+	if err := store.InitSubdirsAndReconcile(ret); err != nil {
+		t.Fatal(err)
+	}
+
+	fullJPG := encodeJPEG(t, makeSolidImage(64, 48, color.RGBA{R: 120, G: 80, B: 40, A: 255}), 85)
+	prevJPG := encodeJPEG(t, makeSolidImage(32, 24, color.RGBA{R: 120, G: 80, B: 40, A: 255}), 85)
+	diffJPG := encodeJPEG(t, makeSolidImage(32, 24, color.RGBA{R: 40, G: 26, B: 13, A: 255}), 85)
+	sid := "s-20261216T120000000000Z-1122334455667788"
+	now := time.Now().UTC()
+
+	// 1. Publish seq=1 WITH diff overlay: verify 0600 custody, clean preview untouched,
+	//    canonical diff_overlay_path + diff_overlay_bytes + diff_bbox in latest.json,
+	//    and retained_bytes == full + preview + diff.
+	bbox1 := &DiffBBox{X: 0, Y: 0, W: 8, H: 6}
+	p1, err := store.PlanAndPublishFramePair(ret, sid, 1, now, time.Time{}, fullJPG, prevJPG, diffJPG, LatestManifest{
+		Device:        "Cam0",
+		Width:         64,
+		Height:        48,
+		PreviewWidth:  32,
+		PreviewHeight: 24,
+		Changed:       true,
+		DiffScore:     0.5,
+		DiffBBox:      bbox1,
+	})
+	if err != nil {
+		t.Fatalf("publish seq=1 with diff overlay: %v", err)
+	}
+	wantDiffPath := filepath.Join(store.OutDir, "frames", sid+"-000001-diff.jpg")
+	if p1.Latest.DiffOverlayPath != wantDiffPath || p1.Latest.DiffOverlayBytes != int64(len(diffJPG)) {
+		t.Fatalf("unexpected diff overlay metadata: %+v", p1.Latest)
+	}
+	wantBytes1 := int64(len(fullJPG) + len(prevJPG) + len(diffJPG))
+	if p1.Latest.RetainedBytes != wantBytes1 {
+		t.Fatalf("retained_bytes=%d, want full+preview+diff=%d", p1.Latest.RetainedBytes, wantBytes1)
+	}
+	var stDiff unix.Stat_t
+	if err := unix.Lstat(wantDiffPath, &stDiff); err != nil {
+		t.Fatalf("lstat diff.jpg: %v", err)
+	}
+	if stDiff.Mode&0o7777 != 0o600 || stDiff.Nlink != 1 {
+		t.Fatalf("diff.jpg custody mode=%04o nlink=%d, want 0600/1", stDiff.Mode&0o7777, stDiff.Nlink)
+	}
+	gotPrevBytes, err := os.ReadFile(p1.Latest.PreviewPath)
+	if err != nil || !bytes.Equal(gotPrevBytes, prevJPG) {
+		t.Fatalf("clean preview.jpg altered or unreadable: err=%v", err)
+	}
+
+	// 2. Publish seq=2 WITHOUT diff overlay: verify diff_overlay_path/bytes omitted from JSON.
+	p2, err := store.PlanAndPublishFramePair(ret, sid, 2, now.Add(time.Second), time.Time{}, fullJPG, prevJPG, nil, LatestManifest{
+		Device:        "Cam0",
+		Width:         64,
+		Height:        48,
+		PreviewWidth:  32,
+		PreviewHeight: 24,
+	})
+	if err != nil {
+		t.Fatalf("publish seq=2 without diff overlay: %v", err)
+	}
+	rawLatest, err := os.ReadFile(filepath.Join(store.OutDir, "latest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawLatest, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, omitted := range []string{"diff_overlay_path", "diff_overlay_bytes", "diff_bbox", "diff_warning"} {
+		if _, exists := rawMap[omitted]; exists {
+			t.Fatalf("latest.json should omit %q when absent: %s", omitted, string(rawLatest))
+		}
+	}
+	wantBytes12 := wantBytes1 + int64(len(fullJPG)+len(prevJPG))
+	if p2.Latest.RetainedBytes != wantBytes12 {
+		t.Fatalf("retained_bytes after seq=2: got %d, want %d", p2.Latest.RetainedBytes, wantBytes12)
+	}
+
+	// 3. --strict-max-bytes MUST include incoming diffJPEG bytes and refuse BEFORE staging/committing!
+	strictRet := RetentionConfig{
+		MaxFrames:      2,
+		MaxBytes:       int64(len(fullJPG)+len(prevJPG)) + 1, // fits full+preview, overflows once diffJPG is included!
+		MinRetain:      1,
+		StrictMaxBytes: true,
+	}
+	if strictRet.MaxBytes < MinMaxBytes {
+		// Pad diffJPG so full+preview+diff crosses MinMaxBytes cleanly.
+		padDiff := append(append([]byte{}, diffJPG...), make([]byte, int(MinMaxBytes))...)
+		strictRet.MaxBytes = MinMaxBytes
+		if _, err := store.PlanAndPublishFramePair(strictRet, sid, 9, now.Add(9*time.Second), time.Time{}, fullJPG, prevJPG, padDiff, LatestManifest{
+			Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24,
+		}); ErrorCodeOf(err) != CodeMaxBytesExceeded {
+			t.Fatalf("strict-max-bytes with diff overlay got %v, want max_bytes_exceeded", err)
+		}
+		if _, err := os.Lstat(filepath.Join(store.OutDir, "frames", sid+"-000009-diff.jpg")); !os.IsNotExist(err) {
+			t.Fatalf("strict overflow left diff.jpg on disk")
+		}
+	}
+
+	// 4. Publish seq=3 (MaxFrames=2): MUST evict seq=1 removing full.jpg, preview.jpg, AND diff.jpg with 0 orphans!
+	p3, err := store.PlanAndPublishFramePair(ret, sid, 3, now.Add(2*time.Second), time.Time{}, fullJPG, prevJPG, diffJPG, LatestManifest{
+		Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24, Changed: true, DiffBBox: bbox1,
+	})
+	if err != nil {
+		t.Fatalf("publish seq=3: %v", err)
+	}
+	if p3.Pruned != 1 {
+		t.Fatalf("expected 1 pruned set, got %d", p3.Pruned)
+	}
+	for _, oldPath := range []string{p1.Latest.FullPath, p1.Latest.PreviewPath, p1.Latest.DiffOverlayPath} {
+		if _, err := os.Lstat(oldPath); !os.IsNotExist(err) {
+			t.Fatalf("pruned seq=1 left orphan artifact %s (err=%v)", oldPath, err)
+		}
+	}
+	wantBytes23 := int64(len(fullJPG)+len(prevJPG)) + int64(len(fullJPG)+len(prevJPG)+len(diffJPG))
+	if p3.Latest.RetainedBytes != wantBytes23 {
+		t.Fatalf("retained_bytes after pruning seq=1: got %d, want %d", p3.Latest.RetainedBytes, wantBytes23)
+	}
+
+	// 5. Simulate mid-prune crash orphan -diff.jpg + crashed .tmp/.diff-<16hex>, then run Reconcile:
+	//    Reconcile MUST clean proven .tmp/.diff-* and orphan -diff.jpg while preserving complete seq=2 & seq=3!
+	orphanDiff := filepath.Join(store.OutDir, "frames", sid+"-000099-diff.jpg")
+	if err := os.WriteFile(orphanDiff, diffJPG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpDiff := filepath.Join(store.OutDir, ".tmp", ".diff-abcdef0123456789")
+	if err := os.WriteFile(tmpDiff, diffJPG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconcile(ret); err != nil {
+		t.Fatalf("Reconcile with orphan diff.jpg and .tmp/.diff: %v", err)
+	}
+	if _, err := os.Lstat(orphanDiff); !os.IsNotExist(err) {
+		t.Fatalf("Reconcile did not remove orphan %s", orphanDiff)
+	}
+	if _, err := os.Lstat(tmpDiff); !os.IsNotExist(err) {
+		t.Fatalf("Reconcile did not remove proven temp %s", tmpDiff)
+	}
+	// Complete seq=3 (full, preview, diff) MUST remain intact!
+	for _, keep := range []string{p3.Latest.FullPath, p3.Latest.PreviewPath, p3.Latest.DiffOverlayPath} {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("Reconcile damaged complete set file %s: %v", keep, err)
+		}
+	}
+
+	// 6. Pre-rename expiry rollback MUST remove full, preview, AND diff.jpg even when
+	//    manifest-temp unlink ALSO fails (Gate-1 P1-5 closure: independent expired flag + storage error priority)!
+	tmpDirPath := filepath.Join(store.OutDir, ".tmp")
+	afterStageManifestForTest = func() {
+		_ = os.Chmod(tmpDirPath, 0o500)
+		time.Sleep(35 * time.Millisecond)
+	}
+	defer func() {
+		afterStageManifestForTest = nil
+		_ = os.Chmod(tmpDirPath, 0o700)
+	}()
+	pubExp, expErr := store.PlanAndPublishFramePair(ret, sid, 4, now.Add(3*time.Second), time.Now().Add(20*time.Millisecond), fullJPG, prevJPG, diffJPG, LatestManifest{
+		Device: "Cam0", Width: 64, Height: 48, PreviewWidth: 32, PreviewHeight: 24,
+	})
+	afterStageManifestForTest = nil
+	_ = os.Chmod(tmpDirPath, 0o700)
+	if pubExp.Committed || ErrorCodeOf(expErr) != CodeStorageError {
+		t.Fatalf("pre-rename expiry with temp-unlink failure: committed=%t err=%v, want committed=false storage_error", pubExp.Committed, expErr)
+	}
+	// All three newly linked seq=4 siblings MUST be rolled back cleanly!
+	for _, suf := range []string{"-000004-full.jpg", "-000004-preview.jpg", "-000004-diff.jpg"} {
+		if _, err := os.Lstat(filepath.Join(store.OutDir, "frames", sid+suf)); !os.IsNotExist(err) {
+			t.Fatalf("pre-rename expiry rollback leaked sibling frames/%s%s (err=%v)", sid, suf, err)
+		}
+	}
+	// Prior latest.json (seq=3) MUST remain intact and valid!
+	afterExpLatest, err := store.ReadLatest()
+	if err != nil || afterExpLatest.Seq != 3 {
+		t.Fatalf("latest.json damaged after pre-rename expiry rollback: latest=%+v err=%v", afterExpLatest, err)
+	}
+	// Clean the leftover staged manifest temp via Reconcile.
+	if err := store.Reconcile(ret); err != nil {
+		t.Fatalf("Reconcile after simulated temp-unlink fault: %v", err)
+	}
+}
+
+func TestRefuseTamperedDiffOverlayOrBBoxInLatestManifest(t *testing.T) {
+	base := shortTempDir(t)
+	outDir := filepath.Join(base, "tampered-latest")
+	store, err := OpenRootAndLock(outDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ret := RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 1}
+	if err := store.InitSubdirsAndReconcile(ret); err != nil {
+		t.Fatal(err)
+	}
+
+	jpg := encodeJPEG(t, makeSolidImage(32, 24, color.RGBA{R: 70, G: 70, B: 70, A: 255}), 85)
+	sid := "s-20261216T120000000000Z-aabbccddeeff0011"
+	pub, err := store.PlanAndPublishFramePair(ret, sid, 1, time.Now().UTC(), time.Time{}, jpg, jpg, nil, LatestManifest{
+		Device: "Cam", Width: 32, Height: 24, PreviewWidth: 32, PreviewHeight: 24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*LatestManifest)
+	}{
+		{
+			name:   "non_canonical_diff_overlay_path",
+			mutate: func(m *LatestManifest) { m.DiffOverlayPath = "/private/tmp/evil-diff.jpg" },
+		},
+		{
+			name:   "wrong_seq_diff_overlay_path",
+			mutate: func(m *LatestManifest) { m.DiffOverlayPath = filepath.Join(store.OutDir, "frames", sid+"-000002-diff.jpg") },
+		},
+		{
+			name:   "bbox_signed_int_overflow",
+			mutate: func(m *LatestManifest) { m.DiffBBox = &DiffBBox{X: 1, Y: 0, W: math.MaxInt, H: 10} },
+		},
+		{
+			name:   "bbox_out_of_bounds_x",
+			mutate: func(m *LatestManifest) { m.DiffBBox = &DiffBBox{X: 30, Y: 0, W: 5, H: 10} },
+		},
+		{
+			name:   "bbox_zero_width",
+			mutate: func(m *LatestManifest) { m.DiffBBox = &DiffBBox{X: 0, Y: 0, W: 0, H: 10} },
+		},
+		{
+			name:   "bbox_negative_y",
+			mutate: func(m *LatestManifest) { m.DiffBBox = &DiffBBox{X: 0, Y: -1, W: 10, H: 10} },
+		},
+		{
+			name: "bbox_zero_preview_dims",
+			mutate: func(m *LatestManifest) {
+				m.PreviewWidth = 0
+				m.DiffBBox = &DiffBBox{X: 0, Y: 0, W: 1, H: 1}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := pub.Latest
+			tc.mutate(&bad)
+			if err := store.WriteAtomicJSON("latest.json", bad); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Reconcile(ret); ErrorCodeOf(err) != CodeStorageError {
+				t.Fatalf("%s: Reconcile got %v, want storage_error", tc.name, err)
+			}
+			// Committed frames MUST remain intact (fail-closed, non-destructive).
+			if _, err := os.Lstat(pub.Latest.FullPath); err != nil {
+				t.Fatalf("%s: committed frame damaged: %v", tc.name, err)
+			}
+		})
 	}
 }

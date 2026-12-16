@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
 	"image/color"
 	"os"
 	"os/exec"
@@ -36,6 +37,7 @@ func makeTestSeriesConfig(t *testing.T, dir, outSub, fakeFFmpeg string) SeriesCo
 		},
 		Interval: 1 * time.Second,
 		Duration: 30 * time.Second,
+		Diff:     DiffConfig{MinDiff: 0, MinDiffSet: true},
 	}
 }
 
@@ -694,7 +696,7 @@ func TestSeriesStopDisappearingSocketInFlightSuccessionAndTimeout(t *testing.T) 
 	// Verify PlanAndPublishFramePair refuses to commit after an expired deadline and leaves zero frames.
 	if _, pErr := holder.PlanAndPublishFramePair(
 		RetentionConfig{MaxFrames: 10, MaxBytes: 1 << 20, MinRetain: 2},
-		sidHold, 1, time.Now().UTC(), time.Now().Add(-time.Millisecond), j1, j1, LatestManifest{Device: "Cam"},
+		sidHold, 1, time.Now().UTC(), time.Now().Add(-time.Millisecond), j1, j1, nil, LatestManifest{Device: "Cam"},
 	); pErr == nil || ErrorCodeOf(pErr) != CodeCaptureTimeout {
 		t.Fatalf("expired deadline publish got %v, want capture_timeout", pErr)
 	}
@@ -862,10 +864,24 @@ func TestSeriesGoldenWireJSONFields(t *testing.T) {
 	if err := json.Unmarshal(rawM, &mMap); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"last_seq", "last_retention_warning", "last_error_code", "last_error"} {
+	for _, key := range []string{"diff_overlay", "diff_warnings", "last_diff_warning", "last_seq", "last_retention_warning", "last_error_code", "last_error"} {
 		if _, ok := mMap[key]; !ok {
 			t.Fatalf("SeriesManifest JSON omitted required zero-valued field %q: %s", key, string(rawM))
 		}
+	}
+
+	// Verify frameEventFromLatest copies diff_overlay_path, diff_bbox, and diff_warning cleanly.
+	ev := frameEventFromLatest(LatestManifest{
+		SeriesID:        m.SeriesID,
+		Seq:             2,
+		FullPath:        "/private/tmp/a-full.jpg",
+		PreviewPath:     "/private/tmp/a-preview.jpg",
+		DiffOverlayPath: "/private/tmp/a-diff.jpg",
+		DiffBBox:        &DiffBBox{X: 10, Y: 20, W: 30, H: 40},
+		DiffWarning:     DiffWarningOverlayRenderFailed,
+	})
+	if ev.DiffOverlayPath != "/private/tmp/a-diff.jpg" || ev.DiffBBox == nil || *ev.DiffBBox != (DiffBBox{X: 10, Y: 20, W: 30, H: 40}) || ev.DiffWarning != DiffWarningOverlayRenderFailed {
+		t.Fatalf("frameEventFromLatest dropped diff fields: %+v", ev)
 	}
 
 	// ControlResponse during starting MUST always serialize last_seq=0.
@@ -970,5 +986,173 @@ func TestRefuseUnboundedOrInvalidDurationAndInterval(t *testing.T) {
 				t.Fatalf("%s got %v, want invalid_args/2", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestSeriesDiffOverlayEndToEndWireAndCleanup(t *testing.T) {
+	dir := shortTempDir(t)
+	bg := color.RGBA{R: 30, G: 60, B: 120, A: 255}
+	red := color.RGBA{R: 245, G: 20, B: 20, A: 255}
+	green := color.RGBA{R: 40, G: 200, B: 60, A: 255}
+
+	// Frame 1 (160x90 -> preview 80x45): solid blue baseline.
+	// Frame 2 (160x90 -> preview 80x45): red patch in top-left [0,20)x[0,12) -> changed!
+	// Frame 3 (160x90 -> preview 80x45): identical to Frame 2 -> static forced_confirm!
+	// Frame 4 (120x80 -> preview 80x53): dimension mismatch -> fail-open diff_dimension_mismatch!
+	// Frame 5+ (120x80 -> preview 80x53): identical to Frame 4 -> static confirm on new baseline, prunes Frame 2!
+	j1 := encodeJPEG(t, makeSolidImage(160, 90, bg), 85)
+	j2 := encodeJPEG(t, makePatchedImage(160, 90, bg, red, image.Rect(0, 0, 20, 12)), 85)
+	j4 := encodeJPEG(t, makeSolidImage(120, 80, green), 85)
+
+	f1Path := filepath.Join(dir, "f1.jpg")
+	f2Path := filepath.Join(dir, "f2.jpg")
+	f4Path := filepath.Join(dir, "f4.jpg")
+	for p, b := range map[string][]byte{f1Path: j1, f2Path: j2, f4Path: j4} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctrFile := filepath.Join(dir, "ctr.txt")
+	fakeFF := writeExecScript(t, dir, "fake-ff-diff", fmt.Sprintf(`
+for a in "$@"; do
+  if [ "$a" = "-list_devices" ]; then
+    cat >&2 <<'INV'
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] Bench Cam 4K
+INV
+    exit 1
+  fi
+done
+n=1
+if [ -f %q ]; then n=$(($(cat %q) + 1)); fi
+echo "$n" > %q
+echo "[in#0 @ 0x100] 'Bench Cam 4K' opened" >&2
+echo "Input #0, avfoundation, from 'Bench Cam 4K:none':" >&2
+if [ "$n" -le 3 ]; then
+  echo "  Stream #0:0, 1, 1/1000000: Video: rawvideo, 1 reference frame, uyvy422, 160x90, 0/1, 1000k tbn" >&2
+else
+  echo "  Stream #0:0, 1, 1/1000000: Video: rawvideo, 1 reference frame, uyvy422, 120x80, 0/1, 1000k tbn" >&2
+fi
+if [ "$n" -eq 1 ]; then
+  /bin/cat %q
+elif [ "$n" -le 3 ]; then
+  /bin/cat %q
+else
+  /bin/cat %q
+fi
+exit 0
+`, ctrFile, ctrFile, ctrFile, f1Path, f2Path, f4Path))
+
+	eventsFile := filepath.Join(dir, "events.jsonl")
+	overlayCheckFile := filepath.Join(dir, "overlay-check.txt")
+	hook := writeExecScript(t, dir, "diff-hook", fmt.Sprintf(`
+line=$(/bin/cat)
+printf '%%s\n' "$line" >> %q
+ov=$(printf '%%s' "$line" | /usr/bin/sed -n 's/.*"diff_overlay_path":"\([^"]*\)".*/\1/p')
+if [ -n "$ov" ] && [ -f "$ov" ]; then
+  mode=$(/usr/bin/stat -f '%%Lp' "$ov")
+  printf '%%s %%s\n' "$mode" "$ov" >> %q
+fi
+`, eventsFile, overlayCheckFile))
+
+	cfg := makeTestSeriesConfig(t, dir, "diff-e2e", fakeFF)
+	cfg.Capture.WarmupFrames = 0
+	cfg.Capture.Retention = RetentionConfig{MaxFrames: 3, MaxBytes: 1 << 20, MinRetain: 1}
+	cfg.Interval = 1 * time.Second
+	cfg.Duration = 25 * time.Second
+	cfg.Diff = DiffConfig{
+		MinDiff:            0.05,
+		MinDiffSet:         true,
+		MaxSkipInterval:    10 * time.Second,
+		MaxSkipIntervalSet: true,
+		DiffOverlay:        true,
+	}
+	cfg.Hook = HookConfig{Path: hook, Timeout: 3 * time.Second}
+
+	reply, err := StartSeries(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("StartSeries: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = StopSeries(context.Background(), StopConfig{OutDir: reply.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second})
+	})
+
+	// Seq 1 readiness MUST omit diff_bbox and diff_overlay_path.
+	if reply.Latest == nil || reply.Latest.DiffBBox != nil || reply.Latest.DiffOverlayPath != "" || reply.Latest.DiffWarning != "" {
+		t.Fatalf("seq 1 should omit diff_bbox/overlay/warning: %+v", reply.Latest)
+	}
+
+	// Wait until 5 frames have been emitted (so seq 2 with diff.jpg has been published AND later pruned by seq 5!).
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		st, sErr := StatusSeries("", reply.OutDir)
+		if sErr == nil && st.Series != nil && st.Series.FramesEmitted >= 5 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stopRep, err := StopSeries(context.Background(), StopConfig{OutDir: reply.OutDir, SeriesID: reply.SeriesID, Timeout: 5 * time.Second})
+	if err != nil || stopRep.State != StateStopped {
+		t.Fatalf("StopSeries: rep=%+v err=%v", stopRep, err)
+	}
+	if stopRep.Series == nil || !stopRep.Series.DiffOverlay || stopRep.Series.FramesEmitted < 5 {
+		t.Fatalf("unexpected stopped series manifest: %+v", stopRep.Series)
+	}
+	if stopRep.Series.DiffWarnings != 1 || stopRep.Series.LastDiffWarning != DiffWarningDimensionMismatch {
+		t.Fatalf("expected exactly 1 diff_dimension_mismatch warning, got count=%d last=%q", stopRep.Series.DiffWarnings, stopRep.Series.LastDiffWarning)
+	}
+
+	// Inspect hook events across seq 1..5.
+	rawEv, err := os.ReadFile(eventsFile)
+	if err != nil {
+		t.Fatalf("read hook events: %v", err)
+	}
+	bySeq := map[int64]FrameEvent{}
+	for _, line := range strings.Split(strings.TrimSpace(string(rawEv)), "\n") {
+		if line == "" {
+			continue
+		}
+		var ev FrameEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("unmarshal hook event %q: %v", line, err)
+		}
+		bySeq[ev.Seq] = ev
+	}
+	ev2, ok2 := bySeq[2]
+	if !ok2 || !ev2.Changed || ev2.DiffBBox == nil || ev2.DiffOverlayPath == "" || ev2.DiffWarning != "" {
+		t.Fatalf("seq 2 hook event missing diff_bbox or diff_overlay_path: %+v (all=%+v)", ev2, bySeq)
+	}
+	if ev2.DiffBBox.X < 0 || ev2.DiffBBox.Y < 0 || ev2.DiffBBox.W <= 0 || ev2.DiffBBox.H <= 0 ||
+		ev2.DiffBBox.X+ev2.DiffBBox.W > ev2.PreviewWidth || ev2.DiffBBox.Y+ev2.DiffBBox.H > ev2.PreviewHeight {
+		t.Fatalf("seq 2 diff_bbox out of bounds: %+v", ev2)
+	}
+	if ev3, ok3 := bySeq[3]; ok3 {
+		if ev3.Changed || ev3.DiffBBox != nil || ev3.DiffOverlayPath != "" {
+			t.Fatalf("seq 3 static forced_confirm should omit bbox & overlay: %+v", ev3)
+		}
+	}
+	if ev4, ok4 := bySeq[4]; ok4 {
+		if ev4.DiffWarning != DiffWarningDimensionMismatch || ev4.DiffBBox != nil || ev4.DiffOverlayPath != "" {
+			t.Fatalf("seq 4 dimension mismatch should carry warning and omit bbox/overlay: %+v", ev4)
+		}
+	}
+	// Verify seq 2 diff.jpg actually existed with exact 0600 permissions when hook fired.
+	ovCheck, err := os.ReadFile(overlayCheckFile)
+	if err != nil || !strings.Contains(string(ovCheck), "600 "+ev2.DiffOverlayPath) {
+		t.Fatalf("expected 0600 diff.jpg observed by hook, got %q (err=%v)", string(ovCheck), err)
+	}
+	// After seq 5 published with MaxFrames=3, seq 2 (including -000002-diff.jpg!) MUST be pruned with 0 orphans!
+	if _, err := os.Lstat(ev2.DiffOverlayPath); !os.IsNotExist(err) {
+		t.Fatalf("pruned seq 2 left orphan diff.jpg at %s", ev2.DiffOverlayPath)
+	}
+	entries, err := os.ReadDir(filepath.Join(reply.OutDir, "frames"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "-000001-") || strings.Contains(e.Name(), "-000002-") {
+			t.Fatalf("unexpected unpruned seq 1/2 artifact in frames/: %s", e.Name())
+		}
 	}
 }
