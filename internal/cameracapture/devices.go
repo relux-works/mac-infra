@@ -10,11 +10,16 @@ import (
 )
 
 var (
+	// FFmpeg <= 6 logged AVFoundation input events under "[AVFoundation indev @ 0x...]";
+	// FFmpeg 7/8 still uses "[AVFoundation indev @ 0x...]" for -list_devices, while
+	// AVFormatContext capture-open logs use "[in#0 @ 0x...]" or "[in#0/avfoundation @ 0x...]".
+	// Anchor strictly at line start with an exact hex pointer to reject [in#1 ...] and mid-line spoofs.
+	avfLogPrefix = `^\[(?:AVFoundation indev|in#0(?:/avfoundation)?) @ 0x[0-9a-fA-F]+\]\s+`
 	// Preserve exact localizedName characters (including spaces and apostrophes).
-	avfDeviceLinePattern  = regexp.MustCompile(`\[AVFoundation indev @ [^\]]+\]\s+\[([0-9]+)\]\s(.*)$`)
+	avfDeviceLinePattern  = regexp.MustCompile(avfLogPrefix + `\[([0-9]+)\]\s(.*)$`)
 	screenNamePattern     = regexp.MustCompile(`(?i)(?:^capture\s+screen\b|\bscreen\s*capture\b)`)
-	openedVideoPattern    = regexp.MustCompile(`\[AVFoundation indev @ [^\]]+\]\s+'(.*)' opened$`)
-	openedAudioPattern    = regexp.MustCompile(`\[AVFoundation indev @ [^\]]+\]\s+audio device '(.*)' opened$`)
+	openedVideoPattern    = regexp.MustCompile(avfLogPrefix + `'(.*)' opened$`)
+	openedAudioPattern    = regexp.MustCompile(avfLogPrefix + `audio device '(.*)' opened$`)
 	streamDimTokenRe      = regexp.MustCompile(`^([0-9]{2,5})x([0-9]{2,5})(?:\s|$)`)
 	audioSyntaxSelectorRe = regexp.MustCompile(`^[0-9]*:[0-9a-zA-Z_-]+$`)
 	digitsOnlyRe          = regexp.MustCompile(`^[0-9]+$`)

@@ -292,3 +292,104 @@ func TestRefuseOpenedDeviceIdentityMismatchOrScreenSwap(t *testing.T) {
 		t.Fatalf("opened audio got %v, want audio_device_forbidden", err)
 	}
 }
+
+func TestVerifyOpenedDeviceFFmpeg8PrefixesAndSpoofRejection(t *testing.T) {
+	selected := CameraDevice{Index: 1, Name: "OBSBOT Meet 2 StreamCamera"}
+
+	const inputBlock = `Input #0, avfoundation, from 'OBSBOT Meet 2 StreamCamera:none':
+  Duration: N/A, start: 688289.579400, bitrate: N/A
+  Stream #0:0, 1, 1/1000000: Video: rawvideo, 1 reference frame (UYVY / 0x59565955), uyvy422, 3840x2160, 0/1, 1000k tbr, 1000k tbn, start 688289.579400
+Stream mapping:
+  Stream #0:0 -> #0:0 (rawvideo (native) -> mjpeg (native))
+Output #0, image2pipe, to 'pipe:1':
+  Stream #0:0, 0, 1/1000000: Video: mjpeg, 1 reference frame, yuv422p(pc, progressive), 3840x2160, 0/1, q=2-31
+`
+
+	// (a) Legacy [AVFoundation indev @ 0x...] + (b) FFmpeg 7/8 [in#0 @ 0x...] and [in#0/avfoundation @ 0x...]
+	for _, tc := range []struct {
+		name   string
+		stderr string
+	}{
+		{
+			name:   "legacy-avfoundation-indev",
+			stderr: "[AVFoundation indev @ 0xaad010140] 'OBSBOT Meet 2 StreamCamera' opened\n" + inputBlock,
+		},
+		{
+			name: "ffmpeg8-in0-live-capture",
+			stderr: "[in#0 @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n" +
+				"[in#0 @ 0xa6a810000] Selected pixel format (yuv420p) is not supported by the input device.\n" +
+				"[in#0 @ 0xa6a810000] Overriding selected pixel format to use uyvy422 instead.\n" +
+				"[in#0/avfoundation @ 0xa6a810000] Probe buffer size limit of 5000000 bytes reached\n" +
+				inputBlock,
+		},
+		{
+			name:   "ffmpeg8-in0-avfoundation-qualified",
+			stderr: "[in#0/avfoundation @ 0xC4C814000] 'OBSBOT Meet 2 StreamCamera' opened\n" + inputBlock,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, err := VerifyOpenedDevice(tc.stderr, selected, "", "")
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if info.OpenedName != selected.Name || info.PixelFormat != "uyvy422" || info.InputWidth != 3840 || info.InputHeight != 2160 {
+				t.Fatalf("unexpected info: %+v", info)
+			}
+		})
+	}
+
+	// Explicit --pixel-format yuv420p MUST still refuse on FFmpeg 8 override lines.
+	overrideStderr := "[in#0 @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n" +
+		"[in#0 @ 0xa6a810000] Selected pixel format (yuv420p) is not supported by the input device.\n" +
+		"[in#0 @ 0xa6a810000] Overriding selected pixel format to use uyvy422 instead.\n" +
+		inputBlock
+	if _, err := VerifyOpenedDevice(overrideStderr, selected, "", "yuv420p"); ErrorCodeOf(err) != CodeFormatMismatch || ExitCodeOf(err) != 2 {
+		t.Fatalf("explicit pixfmt override got %v, want format_mismatch/2", err)
+	}
+
+	// Forbidden audio-device open MUST fail closed across legacy and FFmpeg 7/8 prefixes.
+	for _, prefix := range []string{
+		"[AVFoundation indev @ 0x1]",
+		"[in#0 @ 0xa6a810000]",
+		"[in#0/avfoundation @ 0xa6a810000]",
+	} {
+		stderr := prefix + " 'OBSBOT Meet 2 StreamCamera' opened\n" +
+			prefix + " audio device 'OBSBOT Meet 2 Microphone' opened\n" +
+			inputBlock
+		if _, err := VerifyOpenedDevice(stderr, selected, "", ""); ErrorCodeOf(err) != CodeAudioDeviceForbidden || ExitCodeOf(err) != 2 {
+			t.Fatalf("prefix %s audio open got %v, want audio_device_forbidden/2", prefix, err)
+		}
+	}
+
+	// Screen swap under FFmpeg 8 prefix MUST fail closed as screen_capture_forbidden.
+	if _, err := VerifyOpenedDevice("[in#0 @ 0xa6a810000] 'Capture screen 0' opened\n"+inputBlock, selected, "", ""); ErrorCodeOf(err) != CodeScreenCaptureForbidden || ExitCodeOf(err) != 2 {
+		t.Fatalf("ffmpeg8 screen swap got %v, want screen_capture_forbidden/2", err)
+	}
+
+	// (c) Wrong camera name under FFmpeg 7/8 prefixes -> device_identity_mismatch (exit 2).
+	for _, line := range []string{
+		"[in#0 @ 0xa6a810000] 'FaceTime HD Camera' opened\n",
+		"[in#0/avfoundation @ 0xa6a810000] 'FaceTime HD Camera' opened\n",
+		"[in#0 @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n[AVFoundation indev @ 0x1] 'FaceTime HD Camera' opened\n",
+	} {
+		if _, err := VerifyOpenedDevice(line+inputBlock, selected, "", ""); ErrorCodeOf(err) != CodeDeviceIdentityMismatch || ExitCodeOf(err) != 2 {
+			t.Fatalf("wrong camera %q got %v, want device_identity_mismatch/2", line, err)
+		}
+	}
+
+	// (d) Negative / spoof rejection: [in#1 ...], [out#0 ...], unanchored mid-line spoofs, and non-hex pointers.
+	for _, spoof := range []string{
+		"[in#1 @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n",
+		"[in#1/avfoundation @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n",
+		"[out#0/image2pipe @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n",
+		"debug: [in#0 @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n",
+		" [in#0 @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n",
+		"prefix [AVFoundation indev @ 0x1] 'OBSBOT Meet 2 StreamCamera' opened\n",
+		"[in#0 @ not-a-ptr] 'OBSBOT Meet 2 StreamCamera' opened\n",
+		"[in#0/lavfi @ 0xa6a810000] 'OBSBOT Meet 2 StreamCamera' opened\n",
+	} {
+		if _, err := VerifyOpenedDevice(spoof+inputBlock, selected, "", ""); ErrorCodeOf(err) != CodeDeviceIdentityMismatch || ExitCodeOf(err) != 2 {
+			t.Fatalf("spoof %q MUST be refused as device_identity_mismatch/2, got %v", spoof, err)
+		}
+	}
+}
