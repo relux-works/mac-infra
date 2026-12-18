@@ -19,6 +19,7 @@ import (
 // active JSONL FD for fixed constant filenames inside --out-dir.
 type RotatingWriter struct {
 	dirFD     int
+	dirGID    uint32
 	lockFD    int
 	activeFD  int
 	activeDev int32
@@ -34,6 +35,7 @@ type RotatingWriter struct {
 	// Test-only fault injection hooks (nil in production).
 	afterSwapHook func() error
 	writeHook     func(fd int, p []byte) (int, error)
+	fullSyncHook  func(fd int) error
 }
 
 type StorageConfig struct {
@@ -41,6 +43,17 @@ type StorageConfig struct {
 	Group    string
 	MaxBytes int64
 }
+
+type leafSchemaKind int
+
+const (
+	schemaNone leafSchemaKind = iota
+	schemaDropActive
+	schemaDropBackup
+	schemaDropStage
+	schemaHealth
+	schemaHealthStage
+)
 
 func resolveGroupGID(groupName string) (int, error) {
 	if groupName == "" {
@@ -99,83 +112,86 @@ func expandDarwinSystemPrefix(path string) (string, error) {
 
 // openTrustedDirFD walks every path component from pinned / using O_NOFOLLOW|O_DIRECTORY
 // and verifies ownership, mode bits, and Darwin extended ACLs on every ancestor and leaf.
-func openTrustedDirFD(outDir string, euid uint32) (int, error) {
+func openTrustedDirFD(outDir string, euid uint32) (int, uint32, error) {
 	canonical, err := expandDarwinSystemPrefix(outDir)
 	if err != nil {
-		return -1, err
+		return -1, 0, err
 	}
 	if canonical == "/" {
-		return -1, NewError(CodeUnsafePath, "--out-dir must not be filesystem root", nil)
+		return -1, 0, NewError(CodeUnsafePath, "--out-dir must not be filesystem root", nil)
 	}
 
 	rootFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, NewError(CodeStorageError, "open /", err)
+		return -1, 0, NewError(CodeStorageError, "open /", err)
 	}
-	if err := checkDirCustody(rootFD, "/", euid, false); err != nil {
+	if _, err := checkDirCustody(rootFD, "/", euid, false); err != nil {
 		_ = unix.Close(rootFD)
-		return -1, err
+		return -1, 0, err
 	}
 
 	curFD := rootFD
+	var curGID uint32
 	parts := strings.Split(strings.TrimPrefix(canonical, "/"), "/")
 	curPath := "/"
 	for i, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			_ = unix.Close(curFD)
-			return -1, NewError(CodeUnsafePath, fmt.Sprintf("invalid path component %q", part), nil)
+			return -1, 0, NewError(CodeUnsafePath, fmt.Sprintf("invalid path component %q", part), nil)
 		}
 		nextPath := filepath.Join(curPath, part)
 		nextFD, err := unix.Openat(curFD, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			_ = unix.Close(curFD)
 			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-				return -1, NewError(CodeUnsafePath, fmt.Sprintf("refusing symlink or non-directory at %s", nextPath), err)
+				return -1, 0, NewError(CodeUnsafePath, fmt.Sprintf("refusing symlink or non-directory at %s", nextPath), err)
 			}
-			return -1, NewError(CodeStorageError, fmt.Sprintf("open directory %s", nextPath), err)
+			return -1, 0, NewError(CodeStorageError, fmt.Sprintf("open directory %s", nextPath), err)
 		}
 		isFinal := i == len(parts)-1
-		if err := checkDirCustody(nextFD, nextPath, euid, isFinal); err != nil {
+		st, err := checkDirCustody(nextFD, nextPath, euid, isFinal)
+		if err != nil {
 			_ = unix.Close(nextFD)
 			_ = unix.Close(curFD)
-			return -1, err
+			return -1, 0, err
 		}
 		_ = unix.Close(curFD)
 		curFD = nextFD
+		curGID = st.Gid
 		curPath = nextPath
 	}
-	return curFD, nil
+	return curFD, curGID, nil
 }
 
-func checkDirCustody(fd int, path string, euid uint32, isFinal bool) error {
+func checkDirCustody(fd int, path string, euid uint32, isFinal bool) (unix.Stat_t, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return NewError(CodeStorageError, fmt.Sprintf("fstat %s", path), err)
+		return unix.Stat_t{}, NewError(CodeStorageError, fmt.Sprintf("fstat %s", path), err)
 	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFDIR {
-		return NewError(CodeUnsafePath, fmt.Sprintf("%s is not a directory", path), nil)
+		return unix.Stat_t{}, NewError(CodeUnsafePath, fmt.Sprintf("%s is not a directory", path), nil)
 	}
 	if st.Uid != 0 && st.Uid != euid {
-		return NewError(CodeUnsafePermissions, fmt.Sprintf("%s owned by uid %d (want 0 or %d)", path, st.Uid, euid), nil)
+		return unix.Stat_t{}, NewError(CodeUnsafePermissions, fmt.Sprintf("%s owned by uid %d (want 0 or %d)", path, st.Uid, euid), nil)
 	}
 	if st.Mode&0o6000 != 0 {
-		return NewError(CodeUnsafePermissions, fmt.Sprintf("%s has setuid/setgid bits", path), nil)
+		return unix.Stat_t{}, NewError(CodeUnsafePermissions, fmt.Sprintf("%s has setuid/setgid bits", path), nil)
 	}
 	if isFinal {
 		if st.Mode&0o022 != 0 || st.Mode&unix.S_ISVTX != 0 {
-			return NewError(CodeUnsafePermissions, fmt.Sprintf("output directory %s has unsafe mode %#o", path, st.Mode&0o7777), nil)
+			return unix.Stat_t{}, NewError(CodeUnsafePermissions, fmt.Sprintf("output directory %s has unsafe mode %#o", path, st.Mode&0o7777), nil)
 		}
 	} else {
 		// Non-final ancestors may be sticky (e.g. /private/tmp 01777 or /Library/PrivilegedHelperTools 01755),
 		// but never non-sticky group/world-writable.
 		if st.Mode&0o022 != 0 && st.Mode&unix.S_ISVTX == 0 {
-			return NewError(CodeUnsafePermissions, fmt.Sprintf("ancestor directory %s is group/world writable (%#o)", path, st.Mode&0o7777), nil)
+			return unix.Stat_t{}, NewError(CodeUnsafePermissions, fmt.Sprintf("ancestor directory %s is group/world writable (%#o)", path, st.Mode&0o7777), nil)
 		}
 	}
 	if err := requireSafeACL(fd); err != nil {
-		return NewError(CodeUnsafePermissions, fmt.Sprintf("%s ACL check failed", path), err)
+		return unix.Stat_t{}, NewError(CodeUnsafePermissions, fmt.Sprintf("%s ACL check failed", path), err)
 	}
-	return nil
+	return st, nil
 }
 
 type leafMeta struct {
@@ -183,7 +199,33 @@ type leafMeta struct {
 	st     unix.Stat_t
 }
 
-func inspectExistingLeaf(dirFD int, name string, euid uint32, targetGID int, wantModes []uint16, maxSize int64, schemaCheck string) (leafMeta, error) {
+func checkLeafGID(name string, mode uint16, gid uint32, dirGID uint32, targetGID int) error {
+	egid := uint32(unix.Getegid())
+	switch mode {
+	case 0o640:
+		if targetGID >= 0 {
+			if int(gid) != targetGID {
+				return NewError(CodeUnsafePermissions, fmt.Sprintf("%s has gid %d (want %d)", name, gid, targetGID), nil)
+			}
+			return nil
+		}
+		if gid != egid && gid != dirGID {
+			return NewError(CodeUnsafePermissions, fmt.Sprintf("%s has gid %d (want %d or dir gid %d)", name, gid, egid, dirGID), nil)
+		}
+		return nil
+	case 0o600:
+		// Newly created 0600 files on Darwin inherit parent dirGID before Fchown;
+		// allow dirGID, caller EGID, or configured targetGID, and reject alien groups.
+		if gid == dirGID || gid == egid || (targetGID >= 0 && int(gid) == targetGID) {
+			return nil
+		}
+		return NewError(CodeUnsafePermissions, fmt.Sprintf("%s (0600) has unexpected gid %d", name, gid), nil)
+	default:
+		return NewError(CodeUnsafePermissions, fmt.Sprintf("%s has unsupported mode %#o", name, mode), nil)
+	}
+}
+
+func inspectExistingLeaf(dirFD int, name string, euid uint32, dirGID uint32, targetGID int, wantModes []uint16, maxSize int64, schema leafSchemaKind) (leafMeta, error) {
 	var lst unix.Stat_t
 	err := unix.Fstatat(dirFD, name, &lst, unix.AT_SYMLINK_NOFOLLOW)
 	if errors.Is(err, unix.ENOENT) {
@@ -233,67 +275,314 @@ func inspectExistingLeaf(dirFD int, name string, euid uint32, targetGID int, wan
 	if !modeOK {
 		return leafMeta{}, NewError(CodeUnsafePermissions, fmt.Sprintf("%s has mode %#o (want %v)", name, mode, wantModes), nil)
 	}
-	// When file is 0640 and targetGID is configured, verify group strictly BEFORE any mutation.
-	if mode == 0o640 && targetGID >= 0 && int(fst.Gid) != targetGID {
-		return leafMeta{}, NewError(CodeUnsafePermissions, fmt.Sprintf("%s has gid %d (want %d)", name, fst.Gid, targetGID), nil)
+	if err := checkLeafGID(name, mode, fst.Gid, dirGID, targetGID); err != nil {
+		return leafMeta{}, err
 	}
 	if maxSize >= 0 && fst.Size > maxSize {
 		return leafMeta{}, NewError(CodeStorageError, fmt.Sprintf("%s size %d exceeds limit %d", name, fst.Size, maxSize), nil)
 	}
 
-	if schemaCheck != "" && fst.Size > 0 {
-		switch schemaCheck {
-		case SchemaPFDropsV1:
-			rec, ok, err := readFirstDropRecord(fd)
-			if err != nil || !ok || rec.Schema != SchemaPFDropsV1 || rec.Gen == 0 {
-				// For ActiveLogName only: allow a genuine torn first-line prefix
-				// (<= MaxRecordBytes, no newline yet) that will be truncated to 0
-				// by recoverTornTail under lock; refuse any alien content!
-				if name == ActiveLogName && isTornFirstDropPrefix(fd, fst.Size) {
-					break
-				}
-				return leafMeta{}, NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt drops file %s", name), err)
-			}
-		case SchemaPFHealthV1:
-			raw := make([]byte, fst.Size)
-			if _, err := readFullAt(fd, raw, 0); err != nil {
-				return leafMeta{}, NewError(CodeStorageError, fmt.Sprintf("read health file %s", name), err)
-			}
-			var h HealthSnapshot
-			if err := json.Unmarshal(raw, &h); err != nil || h.Schema != SchemaPFHealthV1 {
-				return leafMeta{}, NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt health file %s", name), err)
-			}
+	if fst.Size > 0 {
+		if err := validateLeafSchema(fd, name, mode, fst.Size, schema); err != nil {
+			return leafMeta{}, err
 		}
 	}
 	return leafMeta{exists: true, st: fst}, nil
 }
 
-func preflightAllLeaves(dirFD int, euid uint32, targetGID int, maxBytes int64) error {
-	checks := []struct {
-		name      string
-		wantModes []uint16
-		maxSize   int64
-		schema    string
-	}{
-		{LockFileName, []uint16{0o600}, 0, ""},
-		{ActiveLogName, []uint16{0o640}, maxBytes, SchemaPFDropsV1},
-		{BackupLogName, []uint16{0o640}, maxBytes, SchemaPFDropsV1},
-		{HealthFileName, []uint16{0o640}, MaxHealthBytes, SchemaPFHealthV1},
-		{StageLogName, []uint16{0o600, 0o640}, maxBytes, ""},
-		{HealthStageName, []uint16{0o600, 0o640}, MaxHealthBytes, ""},
-	}
-	for _, c := range checks {
-		if _, err := inspectExistingLeaf(dirFD, c.name, euid, targetGID, c.wantModes, c.maxSize, c.schema); err != nil {
-			return err
+func validateLeafSchema(fd int, name string, mode uint16, size int64, schema leafSchemaKind) error {
+	const (
+		dropPrefix   = `{"schema":"` + SchemaPFDropsV1 + `",`
+		healthPrefix = `{"schema":"` + SchemaPFHealthV1 + `",`
+	)
+	switch schema {
+	case schemaNone:
+		return nil
+	case schemaDropActive:
+		rec, ok, err := readFirstDropRecord(fd)
+		if err == nil && ok && rec.Schema == SchemaPFDropsV1 && rec.Gen > 0 {
+			return nil
 		}
+		if isTornJSONPrefix(fd, size, MaxRecordBytes, dropPrefix) {
+			return nil
+		}
+		return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt drops file %s", name), err)
+	case schemaDropBackup:
+		first, okF, errF := readFirstDropRecord(fd)
+		last, okL, errL := readLastCompleteDropRecord(fd, size)
+		if errF != nil || errL != nil || !okF || !okL || first.Schema != SchemaPFDropsV1 || last.Schema != SchemaPFDropsV1 || first.Gen == 0 || last.Gen == 0 || first.Gen > last.Gen {
+			return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt backup file %s", name), firstErr(errF, errL))
+		}
+		return nil
+	case schemaDropStage:
+		if mode == 0o600 {
+			rec, ok, err := readFirstDropRecord(fd)
+			if err == nil && ok && rec.Schema == SchemaPFDropsV1 && rec.Gen > 0 {
+				return nil
+			}
+			if isTornJSONPrefix(fd, size, MaxRecordBytes, dropPrefix) {
+				return nil
+			}
+			return NewError(CodeStorageError, fmt.Sprintf("refusing alien 0600 drop stage %s", name), err)
+		}
+		first, okF, errF := readFirstDropRecord(fd)
+		last, okL, errL := readLastCompleteDropRecord(fd, size)
+		if errF != nil || errL != nil || !okF || !okL || first.Schema != SchemaPFDropsV1 || last.Schema != SchemaPFDropsV1 || first.Gen == 0 || last.Gen == 0 || first.Gen > last.Gen {
+			return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt 0640 drop stage %s", name), firstErr(errF, errL))
+		}
+		return nil
+	case schemaHealth:
+		return validateCompleteHealthFD(fd, name, size)
+	case schemaHealthStage:
+		if err := validateCompleteHealthFD(fd, name, size); err == nil {
+			return nil
+		}
+		if mode == 0o600 && isTornJSONPrefix(fd, size, MaxHealthBytes, healthPrefix) {
+			return nil
+		}
+		return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt health stage %s", name), nil)
+	default:
+		return NewError(CodeStorageError, fmt.Sprintf("unknown schema check for %s", name), nil)
+	}
+}
+
+func validateCompleteHealthFD(fd int, name string, size int64) error {
+	raw := make([]byte, size)
+	if _, err := readFullAt(fd, raw, 0); err != nil {
+		return NewError(CodeStorageError, fmt.Sprintf("read health file %s", name), err)
+	}
+	var h HealthSnapshot
+	if err := json.Unmarshal(raw, &h); err != nil || h.Schema != SchemaPFHealthV1 {
+		return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt health file %s", name), err)
 	}
 	return nil
 }
 
+func firstErr(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+type leafSnapshot struct {
+	active      leafMeta
+	backup      leafMeta
+	stage       leafMeta
+	health      leafMeta
+	healthStage leafMeta
+}
+
+func preflightAllLeaves(dirFD int, euid uint32, dirGID uint32, targetGID int, maxBytes int64) (leafSnapshot, error) {
+	var snap leafSnapshot
+	var err error
+	if _, err = inspectExistingLeaf(dirFD, LockFileName, euid, dirGID, targetGID, []uint16{0o600}, 0, schemaNone); err != nil {
+		return leafSnapshot{}, err
+	}
+	if snap.active, err = inspectExistingLeaf(dirFD, ActiveLogName, euid, dirGID, targetGID, []uint16{0o640}, maxBytes, schemaDropActive); err != nil {
+		return leafSnapshot{}, err
+	}
+	if snap.backup, err = inspectExistingLeaf(dirFD, BackupLogName, euid, dirGID, targetGID, []uint16{0o640}, maxBytes, schemaDropBackup); err != nil {
+		return leafSnapshot{}, err
+	}
+	if snap.health, err = inspectExistingLeaf(dirFD, HealthFileName, euid, dirGID, targetGID, []uint16{0o640}, MaxHealthBytes, schemaHealth); err != nil {
+		return leafSnapshot{}, err
+	}
+	if snap.stage, err = inspectExistingLeaf(dirFD, StageLogName, euid, dirGID, targetGID, []uint16{0o600, 0o640}, maxBytes, schemaDropStage); err != nil {
+		return leafSnapshot{}, err
+	}
+	if snap.healthStage, err = inspectExistingLeaf(dirFD, HealthStageName, euid, dirGID, targetGID, []uint16{0o600, 0o640}, MaxHealthBytes, schemaHealthStage); err != nil {
+		return leafSnapshot{}, err
+	}
+	return snap, nil
+}
+
+type stageRecoveryAction int
+
+const (
+	stageNoop stageRecoveryAction = iota
+	stageUnlink
+	stageRenameToBackup
+)
+
+type recoveryPlan struct {
+	unlinkHealthStage bool
+	stageAction       stageRecoveryAction
+	truncateActive    bool
+	activeTruncTo     int64
+	activeGen         uint64
+}
+
+type genRange struct {
+	has   bool
+	first uint64
+	last  uint64
+}
+
+func readGenRangeFD(fd int, size int64) (genRange, error) {
+	if size <= 0 {
+		return genRange{}, nil
+	}
+	first, okF, errF := readFirstDropRecord(fd)
+	last, okL, errL := readLastCompleteDropRecord(fd, size)
+	if errF != nil || errL != nil || !okF || !okL || first.Schema != SchemaPFDropsV1 || last.Schema != SchemaPFDropsV1 || first.Gen == 0 || last.Gen == 0 || first.Gen > last.Gen {
+		return genRange{}, firstErr(errF, errL)
+	}
+	return genRange{has: true, first: first.Gen, last: last.Gen}, nil
+}
+
+// inspectTornTailReadOnly classifies any non-LF trailing fragment on ActiveLogName
+// WITHOUT mutating the file, rejecting fragments > MaxRecordBytes fail-closed.
+func inspectTornTailReadOnly(fd int, size int64) (needTrunc bool, truncTo int64, err error) {
+	if size <= 0 {
+		return false, 0, nil
+	}
+	win := size
+	if win > MaxTailInspectBytes {
+		win = MaxTailInspectBytes
+	}
+	buf := make([]byte, win)
+	startOff := size - win
+	if _, err := readFullAt(fd, buf, startOff); err != nil {
+		return false, 0, NewError(CodeStorageError, "read active tail", err)
+	}
+	if buf[len(buf)-1] == '\n' {
+		return false, size, nil
+	}
+	lastNL := bytes.LastIndexByte(buf, '\n')
+	if lastNL >= 0 {
+		tornLen := len(buf) - (lastNL + 1)
+		if tornLen > MaxRecordBytes {
+			return false, 0, NewError(CodeStorageError, fmt.Sprintf("trailing non-LF fragment (%d B) exceeds max record size", tornLen), nil)
+		}
+		return true, startOff + int64(lastNL+1), nil
+	}
+	if size > MaxRecordBytes {
+		return false, 0, NewError(CodeStorageError, fmt.Sprintf("no newline found in last %d bytes of active log", win), nil)
+	}
+	return true, 0, nil
+}
+
+// planRecoveryUnderLock performs a 100% read-only classification across ALL 6 leaves
+// and validates three-way generation ordering (backup, stage, active) BEFORE any
+// Unlinkat, Renameat, or Ftruncate mutation is permitted.
+func planRecoveryUnderLock(dirFD int, euid uint32, dirGID uint32, targetGID int, maxBytes int64) (recoveryPlan, leafSnapshot, error) {
+	snap, err := preflightAllLeaves(dirFD, euid, dirGID, targetGID, maxBytes)
+	if err != nil {
+		return recoveryPlan{}, leafSnapshot{}, err
+	}
+
+	var plan recoveryPlan
+	plan.unlinkHealthStage = snap.healthStage.exists
+
+	// 1. Read original BackupLogName generation bounds (read-only).
+	var backupRange genRange
+	if snap.backup.exists && snap.backup.st.Size > 0 {
+		bfd, err := unix.Openat(dirFD, BackupLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "open backup for recovery classification", err)
+		}
+		br, bErr := readGenRangeFD(bfd, snap.backup.st.Size)
+		_ = unix.Close(bfd)
+		if bErr != nil || !br.has {
+			return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "corrupt backup generation bounds", bErr)
+		}
+		backupRange = br
+	}
+
+	// 2. Inspect ActiveLogName tail and generation bounds (read-only).
+	var activeRange genRange
+	var effectiveActiveSize int64
+	if snap.active.exists && snap.active.st.Size > 0 {
+		afd, err := unix.Openat(dirFD, ActiveLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "open active for recovery classification", err)
+		}
+		needTrunc, truncTo, tErr := inspectTornTailReadOnly(afd, snap.active.st.Size)
+		if tErr != nil {
+			_ = unix.Close(afd)
+			return recoveryPlan{}, leafSnapshot{}, tErr
+		}
+		plan.truncateActive = needTrunc
+		plan.activeTruncTo = truncTo
+		effectiveActiveSize = truncTo
+		if effectiveActiveSize > 0 {
+			ar, aErr := readGenRangeFD(afd, effectiveActiveSize)
+			_ = unix.Close(afd)
+			if aErr != nil || !ar.has {
+				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "corrupt active generation bounds", aErr)
+			}
+			activeRange = ar
+		} else {
+			_ = unix.Close(afd)
+		}
+	}
+
+	// 3. Validate original backup vs active generation ordering BEFORE any stage action.
+	if backupRange.has && activeRange.has && backupRange.last >= activeRange.first {
+		return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, fmt.Sprintf("backup generation %d is not strictly older than active generation %d; preserving all files untouched", backupRange.last, activeRange.first), nil)
+	}
+
+	// 4. Classify StageLogName (read-only) against both active and original backup bounds.
+	var effectiveBackupLast uint64
+	if backupRange.has {
+		effectiveBackupLast = backupRange.last
+	}
+	if snap.stage.exists {
+		stageMode := snap.stage.st.Mode & 0o7777
+		if stageMode == 0o600 || snap.stage.st.Size == 0 {
+			plan.stageAction = stageUnlink
+		} else {
+			// Non-empty 0640 stage requires a non-empty valid active log to classify ordering;
+			// missing/empty active is ambiguous and MUST fail closed preserving all files untouched!
+			if !snap.active.exists || !activeRange.has {
+				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "unclassifiable non-empty 0640 stage with missing or empty active log; preserving all files untouched", nil)
+			}
+			sfd, err := unix.Openat(dirFD, StageLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "open stage for recovery classification", err)
+			}
+			stageRange, sErr := readGenRangeFD(sfd, snap.stage.st.Size)
+			_ = unix.Close(sfd)
+			if sErr != nil || !stageRange.has {
+				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "unclassifiable non-empty 0640 stage file; preserving all files untouched", sErr)
+			}
+
+			switch {
+			case stageRange.last < activeRange.first:
+				// Case A (post-RENAME_SWAP crash): stage holds retired generation strictly older than active.
+				// Refuse if existing backup already holds a generation >= stage.first!
+				if backupRange.has && backupRange.last >= stageRange.first {
+					return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, fmt.Sprintf("refusing post-swap backup rename: existing backup gen %d >= stage gen %d (active gen %d); preserving all files untouched", backupRange.last, stageRange.first, activeRange.first), nil)
+				}
+				plan.stageAction = stageRenameToBackup
+				effectiveBackupLast = stageRange.last
+			case stageRange.first > activeRange.last:
+				// Case B (pre-RENAME_SWAP crash): unswapped trigger stage strictly newer than active.
+				plan.stageAction = stageUnlink
+			default:
+				// Case C: ambiguous generation overlap — fail closed preserving all files untouched!
+				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, fmt.Sprintf("ambiguous stage/active generation overlap (stage=%d..%d, active=%d..%d); preserving all files untouched", stageRange.first, stageRange.last, activeRange.first, activeRange.last), nil)
+			}
+		}
+	}
+
+	// 5. Compute resulting activeGen deterministically.
+	if activeRange.has {
+		plan.activeGen = activeRange.last
+	} else if effectiveBackupLast > 0 {
+		plan.activeGen = effectiveBackupLast + 1
+	} else {
+		plan.activeGen = 1
+	}
+
+	return plan, snap, nil
+}
+
 // OpenRotatingWriter validates directory & leaf custody without mutating anything,
-// acquires the exclusive non-blocking single-instance lock, runs deterministic
-// cross-restart RENAME_SWAP recovery and bounded tail recovery, and opens the
-// active 0640 JSONL file.
+// acquires the exclusive non-blocking single-instance lock, classifies ALL recovery
+// invariants read-only before mutating anything, commits validated recovery steps,
+// and opens the active 0640 JSONL file.
 func OpenRotatingWriter(cfg StorageConfig) (*RotatingWriter, error) {
 	if cfg.MaxBytes < MinMaxBytes || cfg.MaxBytes > MaxMaxBytes {
 		return nil, NewError(CodeInvalidArgs, fmt.Sprintf("max_bytes %d outside [%d, %d]", cfg.MaxBytes, MinMaxBytes, MaxMaxBytes), nil)
@@ -304,14 +593,14 @@ func OpenRotatingWriter(cfg StorageConfig) (*RotatingWriter, error) {
 	}
 	euid := uint32(unix.Geteuid())
 
-	dirFD, err := openTrustedDirFD(cfg.OutDir, euid)
+	dirFD, dirGID, err := openTrustedDirFD(cfg.OutDir, euid)
 	if err != nil {
 		return nil, err
 	}
 	closeDir := func() { _ = unix.Close(dirFD) }
 
 	// Zero-mutation preflight of all 6 fixed leaves BEFORE creating/locking anything.
-	if err := preflightAllLeaves(dirFD, euid, targetGID, cfg.MaxBytes); err != nil {
+	if _, err := preflightAllLeaves(dirFD, euid, dirGID, targetGID, cfg.MaxBytes); err != nil {
 		closeDir()
 		return nil, err
 	}
@@ -336,6 +625,10 @@ func OpenRotatingWriter(cfg StorageConfig) (*RotatingWriter, error) {
 		closeLockAndDir()
 		return nil, NewError(CodeUnsafePermissions, "lock file custody violation", nil)
 	}
+	if err := checkLeafGID(LockFileName, 0o600, lockSt.Gid, dirGID, targetGID); err != nil {
+		closeLockAndDir()
+		return nil, err
+	}
 	if err := requireSafeACL(lockFD); err != nil {
 		closeLockAndDir()
 		return nil, err
@@ -348,35 +641,48 @@ func OpenRotatingWriter(cfg StorageConfig) (*RotatingWriter, error) {
 		return nil, NewError(CodeStorageError, "flock lock file", err)
 	}
 
-	// Re-verify ALL leaves strictly under the exclusive lock before any recovery or open.
-	if err := preflightAllLeaves(dirFD, euid, targetGID, cfg.MaxBytes); err != nil {
+	// Phase 1 (Read-Only): Re-verify all 6 leaves & classify complete recovery plan BEFORE any mutation!
+	plan, snap, err := planRecoveryUnderLock(dirFD, euid, dirGID, targetGID, cfg.MaxBytes)
+	if err != nil {
 		closeLockAndDir()
 		return nil, err
 	}
 
-	// 1. Clean any leftover health staging file (never authoritative).
-	if hm, err := inspectExistingLeaf(dirFD, HealthStageName, euid, targetGID, []uint16{0o600, 0o640}, MaxHealthBytes, ""); err != nil {
-		closeLockAndDir()
-		return nil, err
-	} else if hm.exists {
+	// Phase 2 (Commit): Execute ONLY validated recovery mutations.
+	if plan.unlinkHealthStage {
 		if err := unix.Unlinkat(dirFD, HealthStageName, 0); err != nil {
 			closeLockAndDir()
 			return nil, NewError(CodeStorageError, "unlink stale health stage", err)
 		}
-		if err := fullSync(dirFD); err != nil {
+		if err := fullSyncFD(dirFD, nil); err != nil {
 			closeLockAndDir()
-			return nil, NewError(CodeStorageError, "sync dir after health stage cleanup", err)
+			return nil, NewError(CodeStorageError, "F_FULLFSYNC dir after health stage cleanup", err)
 		}
 	}
 
-	// 2. Deterministic cross-restart RENAME_SWAP recovery for StageLogName.
-	if err := recoverStageUnderLock(dirFD, euid, targetGID, cfg.MaxBytes); err != nil {
-		closeLockAndDir()
-		return nil, err
+	switch plan.stageAction {
+	case stageRenameToBackup:
+		if err := unix.Renameat(dirFD, StageLogName, dirFD, BackupLogName); err != nil {
+			closeLockAndDir()
+			return nil, NewError(CodeStorageError, "complete post-swap backup rename", err)
+		}
+		if err := fullSyncFD(dirFD, nil); err != nil {
+			closeLockAndDir()
+			return nil, NewError(CodeStorageError, "F_FULLFSYNC dir after post-swap backup rename", err)
+		}
+	case stageUnlink:
+		if err := unix.Unlinkat(dirFD, StageLogName, 0); err != nil {
+			closeLockAndDir()
+			return nil, NewError(CodeStorageError, "unlink pre-swap stage", err)
+		}
+		if err := fullSyncFD(dirFD, nil); err != nil {
+			closeLockAndDir()
+			return nil, NewError(CodeStorageError, "F_FULLFSYNC dir after stage unlink", err)
+		}
 	}
 
-	// 3. Open or create ActiveLogName with bounded torn-tail recovery & generation tracking.
-	activeFD, activeSt, activeGen, err := openOrCreateActiveUnderLock(dirFD, euid, targetGID, cfg.MaxBytes)
+	// Phase 3: Open or create ActiveLogName and apply any validated torn-tail truncation.
+	activeFD, activeSt, err := openOrCreateActiveUnderLock(dirFD, euid, dirGID, targetGID, snap.active, plan)
 	if err != nil {
 		closeLockAndDir()
 		return nil, err
@@ -384,234 +690,86 @@ func OpenRotatingWriter(cfg StorageConfig) (*RotatingWriter, error) {
 
 	return &RotatingWriter{
 		dirFD:     dirFD,
+		dirGID:    dirGID,
 		lockFD:    lockFD,
 		activeFD:  activeFD,
 		activeDev: activeSt.Dev,
 		activeIno: activeSt.Ino,
 		size:      activeSt.Size,
-		activeGen: activeGen,
+		activeGen: plan.activeGen,
 		euid:      euid,
 		targetGID: targetGID,
 		maxBytes:  cfg.MaxBytes,
 	}, nil
 }
 
-// recoverStageUnderLock handles StageLogName deterministically across restarts
-// using monotonic generation numbers (gen uint64):
-//   - Case A (post-RENAME_SWAP crash): 0640 valid stage with stageLastGen < baseFirstGen
-//     -> complete Renameat(StageLogName -> BackupLogName) + fullSync(dirFD). 0 records lost!
-//   - Case B (pre-RENAME_SWAP crash): 0600 or empty stage, OR active absent/empty,
-//     OR valid stage with stageFirstGen > baseLastGen -> unlink StageLogName + fullSync(dirFD).
-//   - Case C (ambiguous 0640 non-empty stage): FAIL CLOSED preserving file untouched!
-func recoverStageUnderLock(dirFD int, euid uint32, targetGID int, maxBytes int64) error {
-	stageMeta, err := inspectExistingLeaf(dirFD, StageLogName, euid, targetGID, []uint16{0o600, 0o640}, maxBytes, "")
-	if err != nil {
-		return err
-	}
-	if !stageMeta.exists {
-		return nil
-	}
-
-	baseMeta, err := inspectExistingLeaf(dirFD, ActiveLogName, euid, targetGID, []uint16{0o640}, maxBytes, SchemaPFDropsV1)
-	if err != nil {
-		return err
-	}
-
-	stageMode := stageMeta.st.Mode & 0o7777
-	// Pre-fchmod (0600) or empty stage or missing/empty active can only be pre-swap.
-	if stageMode == 0o600 || stageMeta.st.Size == 0 || !baseMeta.exists || baseMeta.st.Size == 0 {
-		if err := unix.Unlinkat(dirFD, StageLogName, 0); err != nil {
-			return NewError(CodeStorageError, "unlink pre-swap stage", err)
-		}
-		return fullSync(dirFD)
-	}
-
-	// Both ActiveLogName and 0640 non-empty StageLogName exist: inspect first/last gen bounds.
-	stageFD, err := unix.Openat(dirFD, StageLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return NewError(CodeStorageError, "open stage for recovery", err)
-	}
-	stageFirst, okSF, errSF := readFirstDropRecord(stageFD)
-	stageLast, okSL, errSL := readLastCompleteDropRecord(stageFD, stageMeta.st.Size)
-	_ = unix.Close(stageFD)
-	if errSF != nil || errSL != nil || !okSF || !okSL || stageFirst.Schema != SchemaPFDropsV1 || stageLast.Schema != SchemaPFDropsV1 || stageFirst.Gen == 0 || stageLast.Gen == 0 || stageFirst.Gen > stageLast.Gen {
-		return NewError(CodeStorageError, "ambiguous non-empty 0640 stage file; refusing deletion", nil)
-	}
-
-	baseFD, err := unix.Openat(dirFD, ActiveLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return NewError(CodeStorageError, "open active for stage recovery", err)
-	}
-	baseFirst, okBF, errBF := readFirstDropRecord(baseFD)
-	baseLast, okBL, errBL := readLastCompleteDropRecord(baseFD, baseMeta.st.Size)
-	_ = unix.Close(baseFD)
-	if errBF != nil || errBL != nil || !okBF || !okBL || baseFirst.Gen == 0 || baseLast.Gen == 0 || baseFirst.Gen > baseLast.Gen {
-		return NewError(CodeStorageError, "cannot read active generation bounds for stage recovery", nil)
-	}
-
-	// Case A: Interrupted post-RENAME_SWAP retired generation (stage strictly older than active).
-	if stageLast.Gen < baseFirst.Gen {
-		if err := unix.Renameat(dirFD, StageLogName, dirFD, BackupLogName); err != nil {
-			return NewError(CodeStorageError, "complete post-swap backup rename", err)
-		}
-		return fullSync(dirFD)
-	}
-
-	// Case B: Unswapped pre-RENAME_SWAP trigger record (stage strictly newer than active).
-	if stageFirst.Gen > baseLast.Gen {
-		if err := unix.Unlinkat(dirFD, StageLogName, 0); err != nil {
-			return NewError(CodeStorageError, "unlink unswapped trigger stage", err)
-		}
-		return fullSync(dirFD)
-	}
-
-	// Case C: Ambiguous generation overlap (stage.Gen == base.Gen): preserve & fail closed.
-	return NewError(CodeStorageError, fmt.Sprintf("ambiguous stage/active generation overlap (stage=%d..%d, active=%d..%d); refusing deletion", stageFirst.Gen, stageLast.Gen, baseFirst.Gen, baseLast.Gen), nil)
-}
-
-func openOrCreateActiveUnderLock(dirFD int, euid uint32, targetGID int, maxBytes int64) (int, unix.Stat_t, uint64, error) {
-	backupGen := uint64(0)
-	backupMeta, err := inspectExistingLeaf(dirFD, BackupLogName, euid, targetGID, []uint16{0o640}, maxBytes, SchemaPFDropsV1)
-	if err != nil {
-		return -1, unix.Stat_t{}, 0, err
-	}
-	if backupMeta.exists && backupMeta.st.Size > 0 {
-		bfd, err := unix.Openat(dirFD, BackupLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "open backup for generation read", err)
-		}
-		lastB, ok, lErr := readLastCompleteDropRecord(bfd, backupMeta.st.Size)
-		_ = unix.Close(bfd)
-		if lErr != nil || !ok || lastB.Gen == 0 {
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "corrupt backup tail record", lErr)
-		}
-		backupGen = lastB.Gen
-	}
-
-	baseMeta, err := inspectExistingLeaf(dirFD, ActiveLogName, euid, targetGID, []uint16{0o640}, maxBytes, SchemaPFDropsV1)
-	if err != nil {
-		return -1, unix.Stat_t{}, 0, err
-	}
+func openOrCreateActiveUnderLock(dirFD int, euid uint32, dirGID uint32, targetGID int, baseMeta leafMeta, plan recoveryPlan) (int, unix.Stat_t, error) {
 	if !baseMeta.exists {
 		fd, err := unix.Openat(dirFD, StageLogName, unix.O_RDWR|unix.O_APPEND|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 		if err != nil {
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "create initial stage file", err)
+			return -1, unix.Stat_t{}, NewError(CodeStorageError, "create initial stage file", err)
 		}
 		if err := applyOwnershipAndMode(fd, euid, targetGID, 0o640); err != nil {
 			_ = unix.Close(fd)
 			_ = unix.Unlinkat(dirFD, StageLogName, 0)
-			return -1, unix.Stat_t{}, 0, err
+			return -1, unix.Stat_t{}, err
 		}
-		if err := fullSync(fd); err != nil {
+		if err := fullSyncFD(fd, nil); err != nil {
 			_ = unix.Close(fd)
 			_ = unix.Unlinkat(dirFD, StageLogName, 0)
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "sync initial active file", err)
+			return -1, unix.Stat_t{}, NewError(CodeStorageError, "F_FULLFSYNC initial active file", err)
 		}
 		if err := unix.Renameat(dirFD, StageLogName, dirFD, ActiveLogName); err != nil {
 			_ = unix.Close(fd)
 			_ = unix.Unlinkat(dirFD, StageLogName, 0)
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "install initial active file", err)
+			return -1, unix.Stat_t{}, NewError(CodeStorageError, "install initial active file", err)
 		}
-		if err := fullSync(dirFD); err != nil {
+		if err := fullSyncFD(dirFD, nil); err != nil {
 			_ = unix.Close(fd)
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "sync dir after initial active install", err)
+			return -1, unix.Stat_t{}, NewError(CodeStorageError, "F_FULLFSYNC dir after initial active install", err)
 		}
 		var st unix.Stat_t
 		if err := unix.Fstat(fd, &st); err != nil {
 			_ = unix.Close(fd)
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "fstat initial active file", err)
+			return -1, unix.Stat_t{}, NewError(CodeStorageError, "fstat initial active file", err)
 		}
-		startGen := uint64(1)
-		if backupGen > 0 {
-			startGen = backupGen + 1
-		}
-		return fd, st, startGen, nil
+		return fd, st, nil
 	}
 
 	fd, err := unix.Openat(dirFD, ActiveLogName, unix.O_RDWR|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "open active log", err)
+		return -1, unix.Stat_t{}, NewError(CodeStorageError, "open active log", err)
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		_ = unix.Close(fd)
-		return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "fstat active log", err)
+		return -1, unix.Stat_t{}, NewError(CodeStorageError, "fstat active log", err)
 	}
-	if st.Dev != baseMeta.st.Dev || st.Ino != baseMeta.st.Ino || uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Uid != euid || st.Nlink != 1 || st.Mode&0o7777 != 0o640 {
+	if st.Dev != baseMeta.st.Dev || st.Ino != baseMeta.st.Ino || uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Uid != euid || st.Nlink != 1 || st.Mode&0o7777 != 0o640 || st.Size != baseMeta.st.Size {
 		_ = unix.Close(fd)
-		return -1, unix.Stat_t{}, 0, NewError(CodeUnsafePath, "active log changed during open", nil)
+		return -1, unix.Stat_t{}, NewError(CodeUnsafePath, "active log changed during open", nil)
 	}
-	if targetGID >= 0 && int(st.Gid) != targetGID {
+	if err := checkLeafGID(ActiveLogName, 0o640, st.Gid, dirGID, targetGID); err != nil {
 		_ = unix.Close(fd)
-		return -1, unix.Stat_t{}, 0, NewError(CodeUnsafePermissions, "active log gid changed during open", nil)
+		return -1, unix.Stat_t{}, err
 	}
 	if err := requireSafeACL(fd); err != nil {
 		_ = unix.Close(fd)
-		return -1, unix.Stat_t{}, 0, err
+		return -1, unix.Stat_t{}, err
 	}
 
-	// Bounded torn-tail recovery: truncate any trailing non-LF partial write before appending.
-	if st.Size > 0 {
-		newSize, err := recoverTornTail(fd, st.Size)
-		if err != nil {
+	if plan.truncateActive {
+		if err := unix.Ftruncate(fd, plan.activeTruncTo); err != nil {
 			_ = unix.Close(fd)
-			return -1, unix.Stat_t{}, 0, err
+			return -1, unix.Stat_t{}, NewError(CodeStorageError, "truncate torn tail", err)
 		}
-		st.Size = newSize
-	}
-
-	activeGen := uint64(1)
-	if st.Size > 0 {
-		lastRec, ok, lErr := readLastCompleteDropRecord(fd, st.Size)
-		if lErr != nil || !ok || lastRec.Gen == 0 {
+		if err := fullSyncFD(fd, nil); err != nil {
 			_ = unix.Close(fd)
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, "active log tail is corrupt", lErr)
+			return -1, unix.Stat_t{}, NewError(CodeStorageError, "F_FULLFSYNC after torn tail truncate", err)
 		}
-		if backupGen > 0 && lastRec.Gen <= backupGen {
-			_ = unix.Close(fd)
-			return -1, unix.Stat_t{}, 0, NewError(CodeStorageError, fmt.Sprintf("active generation %d is not newer than backup generation %d", lastRec.Gen, backupGen), nil)
-		}
-		activeGen = lastRec.Gen
-	} else if backupGen > 0 {
-		activeGen = backupGen + 1
+		st.Size = plan.activeTruncTo
 	}
-	return fd, st, activeGen, nil
-}
-
-func recoverTornTail(fd int, size int64) (int64, error) {
-	win := size
-	if win > MaxTailInspectBytes {
-		win = MaxTailInspectBytes
-	}
-	buf := make([]byte, win)
-	startOff := size - win
-	if _, err := readFullAt(fd, buf, startOff); err != nil {
-		return 0, NewError(CodeStorageError, "read active tail", err)
-	}
-	if buf[len(buf)-1] == '\n' {
-		return size, nil
-	}
-	lastNL := bytes.LastIndexByte(buf, '\n')
-	var truncTo int64
-	if lastNL >= 0 {
-		tornLen := len(buf) - (lastNL + 1)
-		if tornLen > MaxRecordBytes {
-			return 0, NewError(CodeStorageError, fmt.Sprintf("trailing non-LF fragment (%d B) exceeds max record size", tornLen), nil)
-		}
-		truncTo = startOff + int64(lastNL+1)
-	} else {
-		if size > MaxRecordBytes {
-			return 0, NewError(CodeStorageError, fmt.Sprintf("no newline found in last %d bytes of active log", win), nil)
-		}
-		truncTo = 0
-	}
-	if err := unix.Ftruncate(fd, truncTo); err != nil {
-		return 0, NewError(CodeStorageError, "truncate torn tail", err)
-	}
-	if err := unix.Fsync(fd); err != nil {
-		return 0, NewError(CodeStorageError, "fsync after torn tail truncate", err)
-	}
-	return truncTo, nil
+	return fd, st, nil
 }
 
 func (w *RotatingWriter) ActiveGen() uint64 { return w.activeGen }
@@ -629,8 +787,8 @@ func (w *RotatingWriter) verifyActiveUnchanged() error {
 	if uint32(fst.Mode)&unix.S_IFMT != unix.S_IFREG || fst.Uid != w.euid || fst.Nlink != 1 || fst.Mode&0o7777 != 0o640 {
 		return NewError(CodeUnsafePath, "active log custody violated before write", nil)
 	}
-	if w.targetGID >= 0 && int(fst.Gid) != w.targetGID {
-		return NewError(CodeUnsafePermissions, "active log gid changed externally before write", nil)
+	if err := checkLeafGID(ActiveLogName, 0o640, fst.Gid, w.dirGID, w.targetGID); err != nil {
+		return err
 	}
 	if err := requireSafeACL(w.activeFD); err != nil {
 		return err
@@ -679,12 +837,12 @@ func (w *RotatingWriter) Append(line []byte, expectedGen uint64) (published bool
 		return true, false, nil
 	}
 
-	// Atomic RENAME_SWAP rotation.
+	// Atomic RENAME_SWAP rotation with strict mandatory F_FULLFSYNC barriers.
 	if expectedGen != w.activeGen+1 {
 		return false, false, NewError(CodeStorageError, fmt.Sprintf("rotating append gen=%d, want %d", expectedGen, w.activeGen+1), nil)
 	}
 	// Re-verify BackupLogName custody and StageLogName absence before staging.
-	if _, err := inspectExistingLeaf(w.dirFD, BackupLogName, w.euid, w.targetGID, []uint16{0o640}, w.maxBytes, SchemaPFDropsV1); err != nil {
+	if _, err := inspectExistingLeaf(w.dirFD, BackupLogName, w.euid, w.dirGID, w.targetGID, []uint16{0o640}, w.maxBytes, schemaDropBackup); err != nil {
 		return false, false, err
 	}
 	var stStage unix.Stat_t
@@ -708,10 +866,10 @@ func (w *RotatingWriter) Append(line []byte, expectedGen uint64) (published bool
 	if err := w.writeAll(stageFD, line); err != nil {
 		return abortPreSwap(NewError(CodeStorageError, "write rotation trigger line", err))
 	}
-	if err := fullSync(stageFD); err != nil {
+	if err := fullSyncFD(stageFD, w.fullSyncHook); err != nil {
 		return abortPreSwap(NewError(CodeStorageError, "F_FULLFSYNC rotation stage", err))
 	}
-	if err := fullSync(w.activeFD); err != nil {
+	if err := fullSyncFD(w.activeFD, w.fullSyncHook); err != nil {
 		return abortPreSwap(NewError(CodeStorageError, "F_FULLFSYNC active log before swap", err))
 	}
 
@@ -747,8 +905,8 @@ func (w *RotatingWriter) Append(line []byte, expectedGen uint64) (published bool
 	}
 	w.rotations++
 
-	// Step 6: Directory sync for power-loss durability.
-	if err := fullSync(w.dirFD); err != nil {
+	// Step 6: Mandatory directory F_FULLFSYNC for power-loss durability.
+	if err := fullSyncFD(w.dirFD, w.fullSyncHook); err != nil {
 		_ = unix.Close(oldFD)
 		return true, true, NewError(CodeStorageError, "F_FULLFSYNC directory after rotation", err)
 	}
@@ -774,8 +932,8 @@ func (w *RotatingWriter) WriteHealth(h HealthSnapshot) error {
 		return NewError(CodeStorageError, fmt.Sprintf("health snapshot %d B exceeds %d B cap", len(raw), MaxHealthBytes), nil)
 	}
 
-	// Re-verify HealthFileName (if present) and HealthStageName (must be absent) before staging.
-	if _, err := inspectExistingLeaf(w.dirFD, HealthFileName, w.euid, w.targetGID, []uint16{0o640}, MaxHealthBytes, SchemaPFHealthV1); err != nil {
+	// Re-verify HealthFileName (if present) before staging.
+	if _, err := inspectExistingLeaf(w.dirFD, HealthFileName, w.euid, w.dirGID, w.targetGID, []uint16{0o640}, MaxHealthBytes, schemaHealth); err != nil {
 		return err
 	}
 	fd, err := unix.Openat(w.dirFD, HealthStageName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
@@ -845,16 +1003,13 @@ func applyOwnershipAndMode(fd int, euid uint32, targetGID int, mode uint32) erro
 	return nil
 }
 
-// fullSync uses Darwin F_FULLFSYNC for real power-loss barrier semantics on APFS,
-// falling back to Fsync only if the underlying mount returns ENOTSUP/EINVAL.
-func fullSync(fd int) error {
+// fullSyncFD enforces mandatory Darwin F_FULLFSYNC power-loss barriers with zero
+// silent fallback to weaker Fsync on ENOTSUP/EINVAL (MB-PFLOG-006).
+func fullSyncFD(fd int, hook func(int) error) error {
+	if hook != nil {
+		return hook(fd)
+	}
 	_, err := unix.FcntlInt(uintptr(fd), unix.F_FULLFSYNC, 0)
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EINVAL) {
-		return unix.Fsync(fd)
-	}
 	return err
 }
 
@@ -952,8 +1107,8 @@ func readLastCompleteDropRecord(fd int, size int64) (DropRecord, bool, error) {
 	return rec, true, nil
 }
 
-func isTornFirstDropPrefix(fd int, size int64) bool {
-	if size <= 0 || size > MaxRecordBytes {
+func isTornJSONPrefix(fd int, size int64, maxBytes int64, wantPrefix string) bool {
+	if size <= 0 || size > maxBytes {
 		return false
 	}
 	buf := make([]byte, size)
@@ -964,7 +1119,6 @@ func isTornFirstDropPrefix(fd int, size int64) bool {
 	if bytes.IndexByte(buf, '\n') >= 0 {
 		return false
 	}
-	const wantPrefix = `{"schema":"` + SchemaPFDropsV1 + `",`
 	s := string(buf)
 	if len(s) < len(wantPrefix) {
 		return strings.HasPrefix(wantPrefix, s)

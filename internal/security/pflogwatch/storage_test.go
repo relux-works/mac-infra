@@ -51,6 +51,23 @@ func makeTestDropLine(t *testing.T, runID string, gen, seq uint64, iface string)
 	return b
 }
 
+func makeTestHealthJSON(t *testing.T, runID string, activeGen uint64) []byte {
+	t.Helper()
+	b, err := json.Marshal(HealthSnapshot{
+		Schema:    SchemaPFHealthV1,
+		RunID:     runID,
+		State:     "running",
+		StartedAt: "2026-12-18T12:00:00.000000Z",
+		UpdatedAt: "2026-12-18T12:00:00.000000Z",
+		Iface:     "pflog0",
+		ActiveGen: activeGen,
+	})
+	if err != nil {
+		t.Fatalf("marshal health: %v", err)
+	}
+	return append(b, '\n')
+}
+
 func makeTrustedTestDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "out")
@@ -143,20 +160,44 @@ func TestRotatingWriterCustodyAndPreflightZeroMutation(t *testing.T) {
 		t.Fatalf("0644 active got code=%q err=%v, want %q", ErrorCodeOf(err), err, CodeUnsafePermissions)
 	}
 
-	// Alien schema at ActiveLogName and HealthFileName refused.
-	alienDir := makeTrustedTestDir(t)
-	if err := os.WriteFile(filepath.Join(alienDir, ActiveLogName), []byte("{\"schema\":\"alien/v1\"}\n"), 0o640); err != nil {
-		t.Fatalf("write: %v", err)
+	// Alien schema at ActiveLogName, HealthFileName, 0640 HealthStageName, and 0600/0640 StageLogName
+	// MUST be refused BEFORE lock creation AND preserved byte-for-byte untouched!
+	alienPayload := []byte("{\"schema\":\"alien/v1\"}\n")
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{ActiveLogName, 0o640},
+		{BackupLogName, 0o640},
+		{HealthFileName, 0o640},
+		{HealthStageName, 0o640},
+		{HealthStageName, 0o600},
+		{StageLogName, 0o640},
+		{StageLogName, 0o600},
+	} {
+		dir := makeTrustedTestDir(t)
+		p := filepath.Join(dir, tc.name)
+		if err := os.WriteFile(p, alienPayload, tc.mode); err != nil {
+			t.Fatalf("write %s: %v", tc.name, err)
+		}
+		if _, err := OpenRotatingWriter(StorageConfig{OutDir: dir, MaxBytes: MinMaxBytes}); ErrorCodeOf(err) != CodeStorageError {
+			t.Fatalf("alien %s (%#o) got code=%q err=%v, want %q", tc.name, tc.mode, ErrorCodeOf(err), err, CodeStorageError)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, LockFileName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("alien %s preflight created lock file", tc.name)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(got, alienPayload) {
+			t.Fatalf("alien %s (%#o) was mutated or unlinked: err=%v", tc.name, tc.mode, err)
+		}
 	}
-	if _, err := OpenRotatingWriter(StorageConfig{OutDir: alienDir, MaxBytes: MinMaxBytes}); ErrorCodeOf(err) != CodeStorageError {
-		t.Fatalf("alien active got code=%q err=%v, want %q", ErrorCodeOf(err), err, CodeStorageError)
+
+	// Mode-specific GID check: 0600 leaf with alien GID is refused.
+	if err := checkLeafGID(LockFileName, 0o600, 999999, 0, 20); ErrorCodeOf(err) != CodeUnsafePermissions {
+		t.Fatalf("0600 alien gid got code=%q err=%v, want %q", ErrorCodeOf(err), err, CodeUnsafePermissions)
 	}
-	alienHealthDir := makeTrustedTestDir(t)
-	if err := os.WriteFile(filepath.Join(alienHealthDir, HealthFileName), []byte("{\"schema\":\"alien/v1\"}\n"), 0o640); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if _, err := OpenRotatingWriter(StorageConfig{OutDir: alienHealthDir, MaxBytes: MinMaxBytes}); ErrorCodeOf(err) != CodeStorageError {
-		t.Fatalf("alien health got code=%q err=%v, want %q", ErrorCodeOf(err), err, CodeStorageError)
+	if err := checkLeafGID(ActiveLogName, 0o640, 0, 0, 20); ErrorCodeOf(err) != CodeUnsafePermissions {
+		t.Fatalf("0640 wrong target gid got code=%q err=%v, want %q", ErrorCodeOf(err), err, CodeUnsafePermissions)
 	}
 
 	// Oversized ActiveLogName (> MaxBytes) refused before lock creation or mutation.
@@ -294,25 +335,29 @@ func TestRotatingWriterTornTailAndAppendRollback(t *testing.T) {
 }
 
 func TestRotatingWriterRenameSwapConcurrentReaderAndCrossRestartRecovery(t *testing.T) {
-	// 1. Concurrent reader during RENAME_SWAP rotations: 0 ENOENT, 0 partial JSON lines.
+	// 1. Concurrent reader during RENAME_SWAP rotations: 0 ENOENT, 0 partial lines, verified non-zero reads across rotations.
 	dir := makeTrustedTestDir(t)
 	w, err := OpenRotatingWriter(StorageConfig{OutDir: dir, MaxBytes: MinMaxBytes})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 
-	var stopReader atomic.Bool
+	var (
+		stopReader    atomic.Bool
+		observedReads atomic.Int64
+		seenGen1      atomic.Bool
+		seenGen2Plus  atomic.Bool
+	)
 	readerErrCh := make(chan error, 1)
 	activePath := filepath.Join(dir, ActiveLogName)
 	go func() {
-		reads := 0
 		for !stopReader.Load() {
 			raw, rErr := os.ReadFile(activePath)
 			if rErr != nil {
 				readerErrCh <- fmt.Errorf("reader saw error during RENAME_SWAP: %w", rErr)
 				return
 			}
-			reads++
+			observedReads.Add(1)
 			lines := bytes.Split(raw, []byte{'\n'})
 			if len(raw) > 0 && len(lines[len(lines)-1]) != 0 {
 				readerErrCh <- fmt.Errorf("reader saw non-LF partial tail (%d B)", len(lines[len(lines)-1]))
@@ -331,19 +376,34 @@ func TestRotatingWriterRenameSwapConcurrentReaderAndCrossRestartRecovery(t *test
 					readerErrCh <- fmt.Errorf("reader saw invalid record: %+v", rec)
 					return
 				}
+				if rec.Gen == 1 {
+					seenGen1.Store(true)
+				}
+				if rec.Gen >= 2 {
+					seenGen2Plus.Store(true)
+				}
 			}
-			time.Sleep(500 * time.Microsecond)
+			time.Sleep(100 * time.Microsecond)
 		}
 		readerErrCh <- nil
 	}()
 
-	// Write enough records to trigger 2 full RENAME_SWAP rotations (gen 1 -> 2 -> 3).
 	var seq uint64
 	for w.Rotations() < 2 {
 		seq++
 		gen := w.ActiveGen()
 		line := makeTestDropLine(t, "pflog-swap-test", gen, seq, "utun233")
 		if w.WillRotate(len(line)) {
+			// Ensure reader gets at least one observation of gen=1 before rotating (bounded wait).
+			waitDeadline := time.Now().Add(2 * time.Second)
+			for w.ActiveGen() == 1 && !seenGen1.Load() && time.Now().Before(waitDeadline) {
+				select {
+				case rErr := <-readerErrCh:
+					t.Fatalf("reader failed before rotation: %v", rErr)
+				default:
+					time.Sleep(500 * time.Microsecond)
+				}
+			}
 			gen++
 			line = makeTestDropLine(t, "pflog-swap-test", gen, seq, "utun233")
 		}
@@ -353,9 +413,17 @@ func TestRotatingWriterRenameSwapConcurrentReaderAndCrossRestartRecovery(t *test
 			t.Fatalf("Append seq=%d failed: pub=%v err=%v", seq, pub, aErr)
 		}
 	}
+	// Ensure reader observes gen>=2 as well.
+	deadline := time.Now().Add(2 * time.Second)
+	for !seenGen2Plus.Load() && time.Now().Before(deadline) {
+		time.Sleep(500 * time.Microsecond)
+	}
 	stopReader.Store(true)
 	if rErr := <-readerErrCh; rErr != nil {
 		t.Fatal(rErr)
+	}
+	if observedReads.Load() < 5 || !seenGen1.Load() || !seenGen2Plus.Load() {
+		t.Fatalf("concurrent reader did not observe rotations: reads=%d gen1=%v gen2+=%v", observedReads.Load(), seenGen1.Load(), seenGen2Plus.Load())
 	}
 	if w.ActiveGen() != 3 || w.Rotations() != 2 {
 		t.Fatalf("post-rotation state mismatch: gen=%d rotations=%d", w.ActiveGen(), w.Rotations())
@@ -364,55 +432,66 @@ func TestRotatingWriterRenameSwapConcurrentReaderAndCrossRestartRecovery(t *test
 		t.Fatalf("close: %v", err)
 	}
 
-	// 2. Cross-restart Case A (post-RENAME_SWAP crash via afterSwapHook):
-	//    Append returns published=true, err!=nil; reopening completes Renameat(stage->backup) with 0 lost records!
+	// 2. Authentic cross-restart Case A (runA fills gen=1 -> restart into runB -> runB writes seq=1 gen=2
+	//    and crashes right after RENAME_SWAP -> restart into runC recovers BOTH complete generations!).
 	dirA := makeTrustedTestDir(t)
-	wA, err := OpenRotatingWriter(StorageConfig{OutDir: dirA, MaxBytes: MinMaxBytes})
+	wRunA, err := OpenRotatingWriter(StorageConfig{OutDir: dirA, MaxBytes: MinMaxBytes})
 	if err != nil {
-		t.Fatalf("open dirA: %v", err)
+		t.Fatalf("open runA: %v", err)
 	}
 	var seqA uint64
 	for {
 		nextLine := makeTestDropLine(t, "pflog-runA", 1, seqA+1, "utun233")
-		if wA.WillRotate(len(nextLine)) {
+		if wRunA.WillRotate(len(nextLine)) {
 			break
 		}
 		seqA++
-		if pub, _, err := wA.Append(nextLine, 1); err != nil || !pub {
-			t.Fatalf("fill gen1: %v", err)
+		if pub, _, err := wRunA.Append(nextLine, 1); err != nil || !pub {
+			t.Fatalf("runA fill gen1: %v", err)
 		}
 	}
-	wA.afterSwapHook = func() error { return errors.New("simulated crash right after RENAME_SWAP") }
-	triggerLine := makeTestDropLine(t, "pflog-runA", 2, seqA+1, "utun233")
-	pub, rot, swapErr := wA.Append(triggerLine, 2)
-	if !pub || rot || swapErr == nil {
-		t.Fatalf("post-swap injected crash got pub=%v rot=%v err=%v, want true false err", pub, rot, swapErr)
+	if err := wRunA.Close(); err != nil {
+		t.Fatalf("close runA: %v", err)
 	}
-	_ = wA.Close()
 
-	// Verify StageLogName still exists with retired gen=1 before recovery.
-	if _, err := os.Stat(filepath.Join(dirA, StageLogName)); err != nil {
-		t.Fatalf("expected leftover stage file after post-swap crash: %v", err)
-	}
-	// Reopen simulates fresh daemon runB after reboot/restart!
-	wA2, err := OpenRotatingWriter(StorageConfig{OutDir: dirA, MaxBytes: MinMaxBytes})
+	// Fresh daemon runB opens existing gen=1, emits its very first record (seq=1, gen=2), and crashes post-swap!
+	wRunB, err := OpenRotatingWriter(StorageConfig{OutDir: dirA, MaxBytes: MinMaxBytes})
 	if err != nil {
-		t.Fatalf("reopen post-swap crash: %v", err)
+		t.Fatalf("open runB: %v", err)
 	}
-	if wA2.ActiveGen() != 2 {
-		t.Fatalf("recovered ActiveGen=%d, want 2", wA2.ActiveGen())
+	if wRunB.ActiveGen() != 1 {
+		t.Fatalf("runB ActiveGen=%d, want 1", wRunB.ActiveGen())
 	}
-	_ = wA2.Close()
+	wRunB.afterSwapHook = func() error { return errors.New("simulated runB crash right after RENAME_SWAP") }
+	triggerRunB := makeTestDropLine(t, "pflog-runB", 2, 1, "utun233")
+	pub, rot, swapErr := wRunB.Append(triggerRunB, 2)
+	if !pub || rot || swapErr == nil {
+		t.Fatalf("runB post-swap crash got pub=%v rot=%v err=%v, want true false err", pub, rot, swapErr)
+	}
+	_ = wRunB.Close()
+
+	if _, err := os.Stat(filepath.Join(dirA, StageLogName)); err != nil {
+		t.Fatalf("expected leftover stage file after runB post-swap crash: %v", err)
+	}
+	// Fresh daemon runC reopens and completes Renameat(stage -> backup) with 0 lost records!
+	wRunC, err := OpenRotatingWriter(StorageConfig{OutDir: dirA, MaxBytes: MinMaxBytes})
+	if err != nil {
+		t.Fatalf("open runC recovery: %v", err)
+	}
+	if wRunC.ActiveGen() != 2 {
+		t.Fatalf("runC recovered ActiveGen=%d, want 2", wRunC.ActiveGen())
+	}
+	_ = wRunC.Close()
 	if _, err := os.Stat(filepath.Join(dirA, StageLogName)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stage file should have been renamed to backup on recovery")
+		t.Fatalf("stage file should have been renamed to backup on runC recovery")
 	}
 	bakRaw, err := os.ReadFile(filepath.Join(dirA, BackupLogName))
-	if err != nil || !strings.Contains(string(bakRaw), fmt.Sprintf(`"seq":%d`, seqA)) {
-		t.Fatalf("retired gen=1 backup missing final seq %d: err=%v", seqA, err)
+	if err != nil || !strings.Contains(string(bakRaw), `"run_id":"pflog-runA"`) || !strings.Contains(string(bakRaw), fmt.Sprintf(`"seq":%d`, seqA)) {
+		t.Fatalf("retired gen=1 backup missing runA final seq %d: err=%v", seqA, err)
 	}
 	actRaw, err := os.ReadFile(filepath.Join(dirA, ActiveLogName))
-	if err != nil || !bytes.Equal(actRaw, triggerLine) {
-		t.Fatalf("active gen=2 trigger record lost: err=%v", err)
+	if err != nil || !bytes.Equal(actRaw, triggerRunB) {
+		t.Fatalf("active gen=2 runB seq=1 record lost: err=%v", err)
 	}
 
 	// 3. Cross-restart Case B (pre-swap stage with gen > active.Gen): unlinked cleanly.
@@ -449,15 +528,141 @@ func TestRotatingWriterRenameSwapConcurrentReaderAndCrossRestartRecovery(t *test
 		t.Fatalf("ambiguous stage file was mutated or deleted: err=%v", err)
 	}
 
-	// 5. Corrupt backup ordering (backup.Gen >= active.Gen) fails closed.
-	dirD := makeTrustedTestDir(t)
-	if err := os.WriteFile(filepath.Join(dirD, ActiveLogName), makeTestDropLine(t, "pflog-runA", 2, 1, "utun233"), 0o640); err != nil {
-		t.Fatalf("write active: %v", err)
+	// 5. Non-empty 0640 stage with missing OR empty active MUST fail closed preserving stage & health stage untouched!
+	for _, createEmptyActive := range []bool{false, true} {
+		dirU := makeTrustedTestDir(t)
+		stageBytes := makeTestDropLine(t, "pflog-runA", 1, 1, "utun233")
+		hStageBytes := makeTestHealthJSON(t, "pflog-runA", 1)
+		if err := os.WriteFile(filepath.Join(dirU, StageLogName), stageBytes, 0o640); err != nil {
+			t.Fatalf("write stage: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dirU, HealthStageName), hStageBytes, 0o640); err != nil {
+			t.Fatalf("write health stage: %v", err)
+		}
+		if createEmptyActive {
+			if err := os.WriteFile(filepath.Join(dirU, ActiveLogName), nil, 0o640); err != nil {
+				t.Fatalf("write empty active: %v", err)
+			}
+		}
+		if _, err := OpenRotatingWriter(StorageConfig{OutDir: dirU, MaxBytes: MinMaxBytes}); ErrorCodeOf(err) != CodeStorageError {
+			t.Fatalf("unclassifiable 0640 stage (emptyActive=%v) got code=%q err=%v, want %q", createEmptyActive, ErrorCodeOf(err), err, CodeStorageError)
+		}
+		if got, err := os.ReadFile(filepath.Join(dirU, StageLogName)); err != nil || !bytes.Equal(got, stageBytes) {
+			t.Fatalf("unclassifiable 0640 stage was mutated/deleted: err=%v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dirU, HealthStageName)); err != nil || !bytes.Equal(got, hStageBytes) {
+			t.Fatalf("health stage was prematurely unlinked on refusal: err=%v", err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(dirD, BackupLogName), makeTestDropLine(t, "pflog-runA", 2, 1, "utun233"), 0o640); err != nil {
-		t.Fatalf("write backup: %v", err)
+
+	// 6. Combined 3-file conflict fixtures:
+	//    (a) active=2 (with torn tail), stage=1, backup=2, healthStage present
+	//    (b) active=3 (with torn tail), stage=1, backup=2, healthStage present
+	//    MUST fail closed BEFORE ANY cleanup, rename, or truncation, preserving ALL 4 files byte-for-byte!
+	for _, tc := range []struct {
+		name      string
+		activeGen uint64
+		stageGen  uint64
+		backupGen uint64
+	}{
+		{"active2_stage1_backup2", 2, 1, 2},
+		{"active3_stage1_backup2", 3, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirX := makeTrustedTestDir(t)
+			activeBytes := append(makeTestDropLine(t, "pflog-runX", tc.activeGen, 1, "utun233"), []byte(`{"schema":"mac-bastion.pf-drops/v1","torn`)...)
+			stageBytes := makeTestDropLine(t, "pflog-runX", tc.stageGen, 1, "utun233")
+			backupBytes := makeTestDropLine(t, "pflog-runX", tc.backupGen, 1, "utun233")
+			hStageBytes := makeTestHealthJSON(t, "pflog-runX", tc.activeGen)
+			if err := os.WriteFile(filepath.Join(dirX, ActiveLogName), activeBytes, 0o640); err != nil {
+				t.Fatalf("write active: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dirX, StageLogName), stageBytes, 0o640); err != nil {
+				t.Fatalf("write stage: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dirX, BackupLogName), backupBytes, 0o640); err != nil {
+				t.Fatalf("write backup: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dirX, HealthStageName), hStageBytes, 0o640); err != nil {
+				t.Fatalf("write health stage: %v", err)
+			}
+			if _, err := OpenRotatingWriter(StorageConfig{OutDir: dirX, MaxBytes: MinMaxBytes}); ErrorCodeOf(err) != CodeStorageError {
+				t.Fatalf("%s got code=%q err=%v, want %q", tc.name, ErrorCodeOf(err), err, CodeStorageError)
+			}
+			// Assert byte-for-byte preservation of ALL 4 files (0 mutations!).
+			for _, f := range []struct {
+				name string
+				want []byte
+			}{
+				{ActiveLogName, activeBytes},
+				{StageLogName, stageBytes},
+				{BackupLogName, backupBytes},
+				{HealthStageName, hStageBytes},
+			} {
+				got, err := os.ReadFile(filepath.Join(dirX, f.name))
+				if err != nil || !bytes.Equal(got, f.want) {
+					t.Fatalf("%s mutated %s on refusal (err=%v, len=%d want %d)", tc.name, f.name, err, len(got), len(f.want))
+				}
+			}
+		})
 	}
-	if _, err := OpenRotatingWriter(StorageConfig{OutDir: dirD, MaxBytes: MinMaxBytes}); ErrorCodeOf(err) != CodeStorageError {
-		t.Fatalf("backup.Gen >= active.Gen got code=%q err=%v, want %q", ErrorCodeOf(err), err, CodeStorageError)
+
+	// 7. Mandatory F_FULLFSYNC barriers propagate ENOTSUP/EINVAL as storage errors without silent fallback,
+	//    preserving exact pre-swap (published=false) vs post-swap (published=true) semantics!
+	for _, faultCall := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("fullsync_enotsup_call_%d", faultCall), func(t *testing.T) {
+			dirF := makeTrustedTestDir(t)
+			wF, err := OpenRotatingWriter(StorageConfig{OutDir: dirF, MaxBytes: MinMaxBytes})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer wF.Close()
+
+			var pre uint64
+			for {
+				ln := makeTestDropLine(t, "pflog-sync", 1, pre+1, "utun233")
+				if wF.WillRotate(len(ln)) {
+					break
+				}
+				pre++
+				if pub, _, aErr := wF.Append(ln, 1); aErr != nil || !pub {
+					t.Fatalf("fill: %v", aErr)
+				}
+			}
+			syncCalls := 0
+			wF.fullSyncHook = func(fd int) error {
+				syncCalls++
+				if syncCalls == faultCall {
+					if faultCall == 2 {
+						return unix.EINVAL
+					}
+					return unix.ENOTSUP
+				}
+				return fullSyncFD(fd, nil)
+			}
+			trig := makeTestDropLine(t, "pflog-sync", 2, pre+1, "utun233")
+			pub, rot, fErr := wF.Append(trig, 2)
+			if ErrorCodeOf(fErr) != CodeStorageError {
+				t.Fatalf("call %d expected storage_error on F_FULLFSYNC fault, got pub=%v rot=%v err=%v", faultCall, pub, rot, fErr)
+			}
+			if faultCall < 3 {
+				// Call 1 = stage F_FULLFSYNC, Call 2 = active F_FULLFSYNC (both pre-swap -> published=false).
+				if pub || rot {
+					t.Fatalf("pre-swap F_FULLFSYNC fault %d got pub=%v rot=%v, want false false", faultCall, pub, rot)
+				}
+				if _, sErr := os.Stat(filepath.Join(dirF, StageLogName)); !errors.Is(sErr, os.ErrNotExist) {
+					t.Fatalf("pre-swap F_FULLFSYNC fault %d leaked stage file", faultCall)
+				}
+			} else {
+				// Call 3 = post-swap directory F_FULLFSYNC -> published=true, rotated=true, err=storage_error!
+				if !pub || !rot {
+					t.Fatalf("post-swap dir F_FULLFSYNC fault got pub=%v rot=%v, want true true", pub, rot)
+				}
+				gotAct, _ := os.ReadFile(filepath.Join(dirF, ActiveLogName))
+				if !bytes.Equal(gotAct, trig) {
+					t.Fatalf("post-swap dir F_FULLFSYNC fault lost published record")
+				}
+			}
+		})
 	}
 }
