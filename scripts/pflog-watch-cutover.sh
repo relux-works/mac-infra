@@ -1,24 +1,51 @@
 #!/usr/bin/env bash
 # Attended root cutover script for works.relux.mac-infra.pflog-watch.
 # Never run unattended and NEVER execute directly from /tmp or an unverified
-# user working tree. First install this script as 0700 root:wheel inside the
-# protected helper directory and verify its SHA-256 before elevation:
+# user working tree. Elevate ONLY through the SIP-protected macOS pre-elevation
+# verifier below, which checks all ancestors, installs a root-owned 0700 stage
+# copy, verifies custody, 0 ACLs, and SHA-256 AS ROOT before installing and
+# exec'ing the protected script in the same root process:
 #
-#   sudo /usr/bin/install -d -o root -g wheel -m 0755 \
-#     /Library/PrivilegedHelperTools/works.relux.mac-infra \
-#     /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch
-#   sudo /usr/bin/install -o root -g wheel -m 0700 \
-#     /ABS/REPO/scripts/pflog-watch-cutover.sh \
-#     /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-cutover.sh
-#   printf '%s  %s\n' '<SCRIPT_SHA256>' \
-#     '/Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-cutover.sh' \
-#     | /usr/bin/shasum -a 256 -c -
-#   sudo /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-cutover.sh \
-#     --expected-script-sha256 <SCRIPT_SHA256> \
-#     --binary /ABS/PATH/mac-pflog-watch \
-#     --expected-sha256 <BIN_SHA256> \
-#     --plist /ABS/PATH/works.relux.mac-infra.pflog-watch.plist \
-#     --expected-plist-sha256 <PLIST_SHA256>
+#   sudo /bin/bash -euo pipefail -c '
+#     SRC="$1"; DST="$2"; WANT_SHA="$3"; shift 3
+#     for d in / /Library /Library/LaunchDaemons /private /private/var /private/var/log; do
+#       [[ -d "$d" && ! -L "$d" ]] || exit 1
+#       [[ "$(/usr/bin/stat -f "%u:%g" "$d")" == "0:0" ]] || exit 1
+#       (( (8#$(/usr/bin/stat -f "%Lp" "$d") & 07022) == 0 )) || exit 1
+#       [[ "$(/bin/ls -lde "$d" | /usr/bin/wc -l | /usr/bin/tr -d " ")" == "1" ]] || exit 1
+#     done
+#     [[ -d /Library/PrivilegedHelperTools && ! -L /Library/PrivilegedHelperTools ]] || exit 1
+#     [[ "$(/usr/bin/stat -f "%u:%g" /Library/PrivilegedHelperTools)" == "0:0" ]] || exit 1
+#     (( (8#$(/usr/bin/stat -f "%Lp" /Library/PrivilegedHelperTools) & 06022) == 0 )) || exit 1
+#     [[ "$(/bin/ls -lde /Library/PrivilegedHelperTools | /usr/bin/wc -l | /usr/bin/tr -d " ")" == "1" ]] || exit 1
+#     for d in /Library/PrivilegedHelperTools/works.relux.mac-infra /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch; do
+#       if [[ ! -e "$d" && ! -L "$d" ]]; then /usr/bin/install -d -o root -g wheel -m 0755 "$d"; fi
+#       [[ -d "$d" && ! -L "$d" ]] || exit 1
+#       [[ "$(/usr/bin/stat -f "%u:%g" "$d")" == "0:0" ]] || exit 1
+#       (( (8#$(/usr/bin/stat -f "%Lp" "$d") & 07022) == 0 )) || exit 1
+#       [[ "$(/bin/ls -lde "$d" | /usr/bin/wc -l | /usr/bin/tr -d " ")" == "1" ]] || exit 1
+#     done
+#     [[ -f "$SRC" && ! -L "$SRC" && ! -L "$DST" ]] || exit 1
+#     TMP="$(/usr/bin/mktemp "${DST}.stage.XXXXXX")"
+#     cleanup_stage() { local rc=$?; /bin/rm -f "$TMP"; exit "$rc"; }
+#     trap cleanup_stage EXIT
+#     /bin/cp "$SRC" "$TMP"
+#     /usr/sbin/chown root:wheel "$TMP"
+#     /bin/chmod 0700 "$TMP"
+#     [[ "$(/usr/bin/stat -f "%u:%g:%Lp:%l" "$TMP")" == "0:0:700:1" ]] || exit 1
+#     [[ "$(/bin/ls -le "$TMP" | /usr/bin/wc -l | /usr/bin/tr -d " ")" == "1" ]] || exit 1
+#     [[ "$(/usr/bin/shasum -a 256 "$TMP" | /usr/bin/awk "{print \$1}")" == "$WANT_SHA" ]] || exit 1
+#     /bin/mv -f "$TMP" "$DST"
+#     trap - EXIT
+#     [[ -f "$DST" && ! -L "$DST" && "$(/usr/bin/stat -f "%u:%g:%Lp:%l" "$DST")" == "0:0:700:1" ]] || exit 1
+#     [[ "$(/bin/ls -le "$DST" | /usr/bin/wc -l | /usr/bin/tr -d " ")" == "1" ]] || exit 1
+#     [[ "$(/usr/bin/shasum -a 256 "$DST" | /usr/bin/awk "{print \$1}")" == "$WANT_SHA" ]] || exit 1
+#     exec "$DST" --expected-script-sha256 "$WANT_SHA" "$@"
+#   ' _ /ABS/REPO/scripts/pflog-watch-cutover.sh \
+#       /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-cutover.sh \
+#       <SCRIPT_SHA256> \
+#       --binary /ABS/PATH/mac-pflog-watch --expected-sha256 <BIN_SHA256> \
+#       --plist /ABS/PATH/works.relux.mac-infra.pflog-watch.plist --expected-plist-sha256 <PLIST_SHA256>
 set -euo pipefail
 
 readonly LABEL="works.relux.mac-infra.pflog-watch"
@@ -63,9 +90,9 @@ done
 [[ "$EXPECTED_BIN_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid --expected-sha256" >&2; exit 2; }
 [[ "$EXPECTED_PLIST_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid --expected-plist-sha256" >&2; exit 2; }
 
-# Refuse relative, traversed, or mutable /tmp script paths BEFORE any privileged work.
+# Refuse relative, repeated-slash, traversed, or mutable /tmp script paths BEFORE any privileged work.
 SELF_PATH="$0"
-[[ "$SELF_PATH" == /* && "$SELF_PATH" != *"/../"* && "$SELF_PATH" != *"/./"* && "$SELF_PATH" != *"/.." && "$SELF_PATH" != *"/." ]] || {
+[[ "$SELF_PATH" == /* && "$SELF_PATH" != *"//"* && "$SELF_PATH" != *"/../"* && "$SELF_PATH" != *"/./"* && "$SELF_PATH" != *"/.." && "$SELF_PATH" != *"/." ]] || {
   echo "refusing non-canonical script path: $SELF_PATH" >&2
   exit 2
 }

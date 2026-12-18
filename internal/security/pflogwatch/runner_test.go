@@ -104,10 +104,6 @@ func TestRunnerBusyLoopCancellationHealthFreshnessAndBPFStatsWrap(t *testing.T) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Stats sequence:
-	// call 0 (startup): recv=0xfffffff0, drop=0xfffffffa
-	// call 1 (busy health refresh at +2s): recv=0x00000005 (+21 wrapped!), drop=0x00000002 (+8 wrapped!)
-	// call 2 (shutdown): injected error -> BPFStatsOK=false while preserving accumulated totals!
 	reader := &fakeBPFReader{
 		bufSize: 4096,
 		reads:   [][]byte{frame, frame, frame, frame},
@@ -199,7 +195,6 @@ func TestRunnerBusyLoopCancellationHealthFreshnessAndBPFStatsWrap(t *testing.T) 
 			idleMu.Lock()
 			idleClock = idleClock.Add(1 * time.Second)
 			idleMu.Unlock()
-			// call 0 (+1s), call 1 (+2s -> fires idle HealthInterval refresh!), call 2 (+3s -> cancel!)
 			if call == 2 {
 				idleCancel()
 			}
@@ -246,8 +241,6 @@ func TestRunnerPostSwapFaultStillCommitsLimiterAndSeqAndWritesErrorHealth(t *tes
 	pkt := buildPFLOGPacket(pflogRealHdrLen, afInetDarwin, pfActionDrop, 0, 1, "utun233", "", 7, 0xffffffff, ip4)
 	frame := buildBPFFrame(1797610000, 1000, uint32(len(pkt)), uint32(len(pkt)), 18, pkt, false)
 
-	// Measure exact length of the live record produced by ParsePFLOGPacket + Run so
-	// seq=1 fits cleanly in gen=1 and seq=2 is guaranteed to cross cfg.MaxBytes and rotate.
 	probeRec, _, _ := ParsePFLOGPacket(time.Unix(1797610000, 1000000).UTC(), "kernel", pkt)
 	probeRec.RunID = "pflog-20261218T120000000000Z-01234567"
 	probeRec.Gen = 1
@@ -274,7 +267,6 @@ func TestRunnerPostSwapFaultStillCommitsLimiterAndSeqAndWritesErrorHealth(t *tes
 			t.Fatalf("pre-fill failed: %v", aErr)
 		}
 	}
-	// If remaining room still fits both probeLine1 and probeLine2, pad one shorter record.
 	if w.Size()+int64(len(probeLine1)+len(probeLine2)) <= cfg.MaxBytes {
 		if pub, _, aErr := w.Append(probeLine1, 1); aErr != nil || !pub {
 			t.Fatalf("pad fill failed: %v", aErr)
@@ -285,8 +277,6 @@ func TestRunnerPostSwapFaultStillCommitsLimiterAndSeqAndWritesErrorHealth(t *tes
 	}
 	w.afterSwapHook = func() error { return errors.New("simulated post-swap failure") }
 
-	// Read 0 at t=0: admits seq=1 (drains Burst=1), then suppresses 2 more drops in the same batch (pending suppressed=2).
-	// Read 1 at t=+1s: admits seq=2 (carrying suppressed=2!) which triggers RENAME_SWAP + post-swap hook fault!
 	var batch0 []byte
 	batch0 = append(batch0, buildBPFFrame(1797610000, 1000, uint32(len(pkt)), uint32(len(pkt)), 18, pkt, true)...)
 	batch0 = append(batch0, buildBPFFrame(1797610000, 2000, uint32(len(pkt)), uint32(len(pkt)), 18, pkt, true)...)
@@ -312,14 +302,30 @@ func TestRunnerPostSwapFaultStillCommitsLimiterAndSeqAndWritesErrorHealth(t *tes
 		},
 	}
 
+	// Inject the ACTUAL RateLimiter instance used by Run so we directly observe
+	// post-swap Commit() effects on production limiter state!
+	rl := NewRateLimiter(cfg)
 	runCtx, runCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer runCancel()
-	err = Run(runCtx, cfg, reader, w, nowFn)
+	err = runWithLimiter(runCtx, cfg, reader, w, rl, nowFn)
 	if ErrorCodeOf(err) != CodeStorageError {
 		t.Fatalf("expected CodeStorageError after post-swap fault, got %v", err)
 	}
 
-	// Verify the published trigger record on disk in gen=2 carried suppressed=2 and seq=2!
+	// 1. Directly observe production RateLimiter state after Run's post-swap error:
+	//    If Run skipped res.Commit() when published==true && wErr!=nil, then:
+	//    (a) rl.Reserve("utun233", t1) would erroneously admit (token not consumed), AND
+	//    (b) rl.Reserve("utun233", t1+1s) would erroneously still carry Suppressed==2!
+	t1 := nowFn()
+	if rl.Reserve("utun233", t1).Admitted {
+		t.Fatalf("production Run did NOT commit token consumption on post-swap published error")
+	}
+	nextRes := rl.Reserve("utun233", t1.Add(1*time.Second))
+	if !nextRes.Admitted || nextRes.Suppressed != 1 {
+		t.Fatalf("production Run did NOT clear pending suppressed count on post-swap published error: got %+v (want Admitted=true, Suppressed=1)", nextRes)
+	}
+
+	// 2. Verify published record in gen=2 and error health snapshot.
 	actRaw, err := os.ReadFile(filepath.Join(dir, ActiveLogName))
 	if err != nil {
 		t.Fatalf("read active gen2: %v", err)
@@ -342,52 +348,5 @@ func TestRunnerPostSwapFaultStillCommitsLimiterAndSeqAndWritesErrorHealth(t *tes
 	}
 	if health.State != "error" || health.ActiveGen != 2 || health.ActiveSeq != 2 || health.EmittedTotal != 2 || health.SuppressedIface != 2 {
 		t.Fatalf("post-swap health accounting mismatch: %+v", health)
-	}
-
-	// Direct observable limiter-state check on post-swap fault:
-	// After Append returns published=true, committing res MUST drain token and clear pending suppressed to 0!
-	dir2 := makeTrustedTestDir(t)
-	w2, err := OpenRotatingWriter(StorageConfig{OutDir: dir2, Group: "", MaxBytes: MinMaxBytes})
-	if err != nil {
-		t.Fatalf("open w2: %v", err)
-	}
-	defer w2.Close()
-	for {
-		ln := makeTestDropLine(t, "pflog-lim", 1, 1, "utun233")
-		if w2.WillRotate(len(ln)) {
-			break
-		}
-		if _, _, err := w2.Append(ln, 1); err != nil {
-			t.Fatalf("fill w2: %v", err)
-		}
-	}
-	w2.afterSwapHook = func() error { return errors.New("post-swap fault") }
-	rl := NewRateLimiter(cfg)
-	t0 := time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
-	rl.Reserve("utun233", t0).Commit()
-	if rl.Reserve("utun233", t0).Admitted {
-		t.Fatalf("expected suppression at t0")
-	}
-	t1 := t0.Add(1 * time.Second)
-	res := rl.Reserve("utun233", t1)
-	if !res.Admitted || res.Suppressed != 1 {
-		t.Fatalf("expected admitted with suppressed=1, got %+v", res)
-	}
-	pub, _, aErr := w2.Append(makeTestDropLine(t, "pflog-lim", 2, 1, "utun233"), 2)
-	if !pub || aErr == nil {
-		t.Fatalf("expected published=true + err, got pub=%v err=%v", pub, aErr)
-	}
-	if pub {
-		res.Commit()
-	}
-	// Observable proof that Commit took effect:
-	// (a) another Reserve at t1 is denied (token was consumed);
-	// (b) Reserve at t1+1s has Suppressed==1 (only the single denied call above, NOT the committed pre-swap suppression!).
-	if rl.Reserve("utun233", t1).Admitted {
-		t.Fatalf("expected committed token to be consumed at t1")
-	}
-	resNext := rl.Reserve("utun233", t1.Add(1*time.Second))
-	if !resNext.Admitted || resNext.Suppressed != 1 {
-		t.Fatalf("expected cleared prior suppression (only 1 new suppression), got %+v", resNext)
 	}
 }

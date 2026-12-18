@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +127,49 @@ func TestCLIFlagsValidationExitCodesAndErrors(t *testing.T) {
 	}
 }
 
+// sandboxScript rewrites ONLY hardcoded host paths/owner checks in a temporary copy
+// of a real tracked deployment script so tests execute its complete state machine
+// hermetically against stub tools inside t.TempDir() without modifying tracked files.
+func sandboxScript(t *testing.T, srcPath, dstPath, rootDir, stubBinDir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", srcPath, err)
+	}
+	uid := strconv.Itoa(os.Geteuid())
+	gid := strconv.Itoa(os.Getegid())
+
+	s := string(raw)
+	repls := []struct{ old, new string }{
+		{`"/Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch"`, fmt.Sprintf(`"%s/Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch"`, rootDir)},
+		{`"/Library/PrivilegedHelperTools/works.relux.mac-infra"`, fmt.Sprintf(`"%s/Library/PrivilegedHelperTools/works.relux.mac-infra"`, rootDir)},
+		{`"/Library/LaunchDaemons/${LABEL}.plist"`, fmt.Sprintf(`"%s/Library/LaunchDaemons/${LABEL}.plist"`, rootDir)},
+		{`"/Library/LaunchDaemons/.${LABEL}.plist.stage.XXXXXX"`, fmt.Sprintf(`"%s/Library/LaunchDaemons/.${LABEL}.plist.stage.XXXXXX"`, rootDir)},
+		{`"/private/var/log"`, fmt.Sprintf(`"%s/private/var/log"`, rootDir)},
+		{`verify_trusted_dir "/" 0`, fmt.Sprintf(`verify_trusted_dir "%s" 0`, rootDir)},
+		{`verify_trusted_dir "/Library" 0`, fmt.Sprintf(`verify_trusted_dir "%s/Library" 0`, rootDir)},
+		{`verify_trusted_dir "/Library/PrivilegedHelperTools" 1`, fmt.Sprintf(`verify_trusted_dir "%s/Library/PrivilegedHelperTools" 1`, rootDir)},
+		{`verify_trusted_dir "/Library/LaunchDaemons" 0`, fmt.Sprintf(`verify_trusted_dir "%s/Library/LaunchDaemons" 0`, rootDir)},
+		{`verify_trusted_dir "/private" 0`, fmt.Sprintf(`verify_trusted_dir "%s/private" 0`, rootDir)},
+		{`verify_trusted_dir "/private/var" 0`, fmt.Sprintf(`verify_trusted_dir "%s/private/var" 0`, rootDir)},
+		{`verify_trusted_dir "/private/var/log" 0`, fmt.Sprintf(`verify_trusted_dir "%s/private/var/log" 0`, rootDir)},
+		{`[[ "$(id -u)" -eq 0 ]]`, fmt.Sprintf(`[[ "$(id -u)" -eq %s ]]`, uid)},
+		{`[[ "$uid" == "0" && "$gid" == "0" ]]`, fmt.Sprintf(`[[ "$uid" == "%s" && "$gid" == "%s" ]]`, uid, gid)},
+		{`[[ "$uid" == "0" && "$gid" == "0" && "$nlink" == "1" && "$mode" == "$want_mode" ]]`, fmt.Sprintf(`[[ "$uid" == "%s" && "$gid" == "%s" && "$nlink" == "1" && "$mode" == "$want_mode" ]]`, uid, gid)},
+		{`/usr/sbin/chown root:wheel`, `/usr/bin/true`},
+		{`/usr/bin/codesign`, filepath.Join(stubBinDir, "codesign")},
+		{`/sbin/ifconfig`, filepath.Join(stubBinDir, "ifconfig")},
+		{`/bin/launchctl`, filepath.Join(stubBinDir, "launchctl")},
+	}
+	for _, r := range repls {
+		s = strings.ReplaceAll(s, r.old, r.new)
+	}
+	if err := os.WriteFile(dstPath, []byte(s), 0o700); err != nil {
+		t.Fatalf("write sandbox script %s: %v", dstPath, err)
+	}
+	return sha256HexFile(t, dstPath)
+}
+
 func TestLaunchDaemonPlistAndCutoverRollbackScripts(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -176,98 +221,32 @@ func TestLaunchDaemonPlistAndCutoverRollbackScripts(t *testing.T) {
 	dummyHex := strings.Repeat("a", 64)
 	badHex := strings.Repeat("b", 64)
 
-	// 1. Static syntax, ancestor/ACL/codesign/pflog0 UP parity, repeat-backup preservation, and rollback ordering.
-	for _, tc := range []struct {
-		path string
-		want []string
-	}{
-		{
-			path: cutoverPath,
-			want: []string{
-				`verify_trusted_dir "/"`,
-				`verify_trusted_dir "/Library"`,
-				`verify_trusted_dir "/Library/PrivilegedHelperTools" 1`,
-				`verify_trusted_dir "/Library/LaunchDaemons"`,
-				`verify_trusted_dir "$HELPER_PARENT"`,
-				`verify_trusted_dir "$HELPER_DIR"`,
-				`verify_trusted_file "$CANONICAL_SCRIPT" "700" "$EXPECTED_SCRIPT_SHA"`,
-				`verify_trusted_file "$BIN_TMP"`,
-				`verify_codesign "$BIN_TMP"`,
-				`verify_trusted_file "$PLIST_TMP"`,
-				`PRESERVING_EXISTING_PRE_DIR187_BACKUP`,
-				`ensure_pflog0_up`,
-				`/sbin/ifconfig pflog0 create`,
-				`/sbin/ifconfig pflog0 up`,
-				`"<UP,"`,
-				`plutil -lint`,
-			},
-		},
-		{
-			path: rollbackPath,
-			want: []string{
-				`verify_trusted_dir "/"`,
-				`verify_trusted_dir "/Library"`,
-				`verify_trusted_dir "/Library/PrivilegedHelperTools" 1`,
-				`verify_trusted_dir "/Library/LaunchDaemons"`,
-				`verify_trusted_dir "$HELPER_PARENT"`,
-				`verify_trusted_dir "$HELPER_DIR"`,
-				`verify_trusted_file "$CANONICAL_SCRIPT" "700" "$EXPECTED_SCRIPT_SHA"`,
-				`verify_trusted_file "$BAK_BIN"`,
-				`verify_codesign "$BAK_BIN"`,
-				`verify_trusted_file "$BAK_PLIST"`,
-				`plutil -lint "$BAK_PLIST"`,
-				`ensure_pflog0_up`,
-				`"<UP,"`,
-				`--expected-bak-sha256`,
-				`--expected-bak-plist-sha256`,
-			},
-		},
-	} {
-		if out, err := exec.Command("/bin/bash", "-n", tc.path).CombinedOutput(); err != nil {
-			t.Fatalf("bash -n %s failed: %v\n%s", tc.path, err, out)
+	// 1. Static syntax & required activation call-site ordering in BOTH scripts.
+	for _, p := range []string{cutoverPath, rollbackPath} {
+		if out, err := exec.Command("/bin/bash", "-n", p).CombinedOutput(); err != nil {
+			t.Fatalf("bash -n %s failed: %v\n%s", p, err, out)
 		}
-		b, err := os.ReadFile(tc.path)
+		b, err := os.ReadFile(p)
 		if err != nil {
-			t.Fatalf("read %s: %v", tc.path, err)
+			t.Fatalf("read %s: %v", p, err)
 		}
 		s := string(b)
-		for _, w := range tc.want {
-			if !strings.Contains(s, w) {
-				t.Fatalf("%s missing required security check: %s", tc.path, w)
-			}
+		// Verify standalone ensure_pflog0_up invocation occurs AFTER its function definition and strictly BEFORE launchctl bootstrap!
+		defIdx := strings.Index(s, "ensure_pflog0_up()")
+		bootIdx := strings.Index(s, `/bin/launchctl bootstrap`)
+		if defIdx < 0 || bootIdx < 0 {
+			t.Fatalf("%s missing ensure_pflog0_up() or launchctl bootstrap", p)
+		}
+		afterDef := s[defIdx+len("ensure_pflog0_up()"):bootIdx]
+		if !strings.Contains(afterDef, "\nensure_pflog0_up\n") && !strings.Contains(afterDef, "\n  ensure_pflog0_up\n") {
+			t.Fatalf("%s does not invoke ensure_pflog0_up strictly before launchctl bootstrap", p)
+		}
+		if !strings.Contains(s, `exec "$DST" --expected-script-sha256 "$WANT_SHA" "$@"`) {
+			t.Fatalf("%s header missing atomic root pre-elevation verifier+exec command", p)
 		}
 	}
 
-	// Verify rollback validates backup binary, codesign, and plist STRICTLY BEFORE launchctl bootout!
-	rbRaw, err := os.ReadFile(rollbackPath)
-	if err != nil {
-		t.Fatalf("read rollback: %v", err)
-	}
-	rbStr := string(rbRaw)
-	restoreIdx := strings.Index(rbStr, `if [[ "$RESTORE_BAK" == "1" ]]; then`)
-	if restoreIdx < 0 {
-		t.Fatalf("rollback missing restore branch")
-	}
-	restoreBody := rbStr[restoreIdx:]
-	bootoutIdx := strings.Index(restoreBody, `/bin/launchctl bootout`)
-	for _, preCheck := range []string{
-		`verify_trusted_file "$BAK_BIN"`,
-		`verify_codesign "$BAK_BIN"`,
-		`verify_trusted_file "$BAK_PLIST"`,
-		`/usr/bin/plutil -lint "$BAK_PLIST"`,
-	} {
-		idx := strings.Index(restoreBody, preCheck)
-		if idx < 0 || bootoutIdx < 0 || idx > bootoutIdx {
-			t.Fatalf("rollback check %q (idx=%d) must occur BEFORE launchctl bootout (idx=%d)", preCheck, idx, bootoutIdx)
-		}
-	}
-
-	// 2. Live negative provenance execution tests on BOTH cutover and rollback scripts (unprivileged):
-	//    (a) missing --expected-script-sha256 -> exit 2
-	//    (b) copy under /tmp -> refused with exit 2 ("refusing mutable temporary script path")
-	//    (c) relative $0 path -> refused with exit 2 ("refusing non-canonical script path")
-	//    (d) mismatched --expected-script-sha256 -> refused with exit 1 ("script SHA-256 mismatch")
-	//    (e) matching SHA-256 as non-root -> refused with exit 1 ("must run as root")
+	// 2. Live negative provenance execution tests on REAL tracked scripts (unprivileged).
 	for _, tc := range []struct {
 		name      string
 		srcPath   string
@@ -278,16 +257,15 @@ func TestLaunchDaemonPlistAndCutoverRollbackScripts(t *testing.T) {
 	} {
 		t.Run("provenance_"+tc.name, func(t *testing.T) {
 			realSHA := sha256HexFile(t, tc.srcPath)
+			var exitErr *exec.ExitError
 
 			// (a) Missing --expected-script-sha256 -> exit 2.
-			cmd := exec.Command("/bin/bash", append([]string{tc.srcPath}, tc.extraArgs...)...)
-			out, runErr := cmd.CombinedOutput()
-			var exitErr *exec.ExitError
+			out, runErr := exec.Command("/bin/bash", append([]string{tc.srcPath}, tc.extraArgs...)...).CombinedOutput()
 			if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 2 {
 				t.Fatalf("%s missing script sha got err=%v out=%s, want exit 2", tc.name, runErr, out)
 			}
 
-			// (b) Copy inside /tmp -> refused with exit 2.
+			// (b) Copy inside /tmp AND repeated-slash //tmp -> refused with exit 2.
 			tmpDir, mkErr := os.MkdirTemp("/tmp", "pflog-prov-test-*")
 			if mkErr != nil {
 				t.Fatalf("mkdirtemp /tmp: %v", mkErr)
@@ -298,10 +276,13 @@ func TestLaunchDaemonPlistAndCutoverRollbackScripts(t *testing.T) {
 			if err := os.WriteFile(tmpCopy, raw, 0o700); err != nil {
 				t.Fatalf("write tmp copy: %v", err)
 			}
-			argsTmp := append([]string{tmpCopy, "--expected-script-sha256", realSHA}, tc.extraArgs...)
-			out, runErr = exec.Command("/bin/bash", argsTmp...).CombinedOutput()
+			out, runErr = exec.Command("/bin/bash", append([]string{tmpCopy, "--expected-script-sha256", realSHA}, tc.extraArgs...)...).CombinedOutput()
 			if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 2 || !strings.Contains(string(out), "refusing mutable temporary script path") {
 				t.Fatalf("%s /tmp execution got err=%v out=%s, want exit 2 mutable tmp refusal", tc.name, runErr, out)
+			}
+			out, runErr = exec.Command("/bin/bash", append([]string{"/" + tmpCopy, "--expected-script-sha256", realSHA}, tc.extraArgs...)...).CombinedOutput()
+			if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 2 || !strings.Contains(string(out), "refusing non-canonical script path") {
+				t.Fatalf("%s repeated-slash //tmp got err=%v out=%s, want exit 2 non-canonical refusal", tc.name, runErr, out)
 			}
 
 			// (c) Relative $0 path -> refused with exit 2.
@@ -312,8 +293,6 @@ func TestLaunchDaemonPlistAndCutoverRollbackScripts(t *testing.T) {
 				t.Fatalf("%s relative path got err=%v out=%s, want exit 2 non-canonical refusal", tc.name, runErr, out)
 			}
 
-			// Copy into t.TempDir() (/var/folders/... on macOS, outside /tmp) so bad-SHA and non-root checks
-			// run identically even when the test repo itself is staged under /tmp on a build host.
 			nonTmpCopy := filepath.Join(t.TempDir(), filepath.Base(tc.srcPath))
 			if err := os.WriteFile(nonTmpCopy, raw, 0o700); err != nil {
 				t.Fatalf("write non-tmp copy: %v", err)
@@ -324,22 +303,273 @@ func TestLaunchDaemonPlistAndCutoverRollbackScripts(t *testing.T) {
 			if wrongSHA == realSHA {
 				wrongSHA = strings.Repeat("c", 64)
 			}
-			argsBad := append([]string{nonTmpCopy, "--expected-script-sha256", wrongSHA}, tc.extraArgs...)
-			out, runErr = exec.Command("/bin/bash", argsBad...).CombinedOutput()
+			out, runErr = exec.Command("/bin/bash", append([]string{nonTmpCopy, "--expected-script-sha256", wrongSHA}, tc.extraArgs...)...).CombinedOutput()
 			if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(string(out), "script SHA-256 mismatch") {
 				t.Fatalf("%s bad sha got err=%v out=%s, want exit 1 SHA-256 mismatch", tc.name, runErr, out)
 			}
 
 			// (e) Valid absolute path + matching SHA-256 as non-root -> refused with exit 1 ("must run as root").
 			if os.Geteuid() != 0 {
-				argsOK := append([]string{nonTmpCopy, "--expected-script-sha256", realSHA}, tc.extraArgs...)
-				out, runErr = exec.Command("/bin/bash", argsOK...).CombinedOutput()
+				out, runErr = exec.Command("/bin/bash", append([]string{nonTmpCopy, "--expected-script-sha256", realSHA}, tc.extraArgs...)...).CombinedOutput()
 				if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(string(out), "must run as root") {
 					t.Fatalf("%s non-root got err=%v out=%s, want exit 1 root refusal", tc.name, runErr, out)
 				}
 			}
 		})
 	}
+
+	// 3. Isolated execution fixture for the atomic pre-elevation verifier+exec sequence.
+	t.Run("isolated_pre_elevation_verifier", func(t *testing.T) {
+		base := t.TempDir()
+		uid := strconv.Itoa(os.Geteuid())
+		gid := strconv.Itoa(os.Getegid())
+		srcScript := filepath.Join(base, "src.sh")
+		dstScript := filepath.Join(base, "protected", "installed.sh")
+		if err := os.MkdirAll(filepath.Dir(dstScript), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		execLog := filepath.Join(base, "exec.log")
+		payload := fmt.Sprintf("#!/usr/bin/env bash\necho \"EXECUTED:$0:$*\" > %q\n", execLog)
+		if err := os.WriteFile(srcScript, []byte(payload), 0o600); err != nil {
+			t.Fatalf("write src: %v", err)
+		}
+		goodSHA := sha256HexFile(t, srcScript)
+
+		// Extract and run the EXACT SIP-only verifier body documented in pflog-watch-cutover.sh
+		// (remapping ONLY root paths & root:wheel checks to t.TempDir() + caller uid:gid).
+		cutRaw, err := os.ReadFile(cutoverPath)
+		if err != nil {
+			t.Fatalf("read cutover: %v", err)
+		}
+		var verifierLines []string
+		inBlock := false
+		for _, ln := range strings.Split(string(cutRaw), "\n") {
+			if strings.Contains(ln, "sudo /bin/bash -euo pipefail -c '") {
+				inBlock = true
+				continue
+			}
+			if inBlock {
+				if strings.Contains(ln, "' _ /ABS/REPO/") {
+					break
+				}
+				verifierLines = append(verifierLines, strings.TrimPrefix(ln, "#"))
+			}
+		}
+		if len(verifierLines) == 0 {
+			t.Fatalf("failed to extract pre-elevation verifier block from cutover header")
+		}
+		sbRoot := filepath.Join(base, "sbroot")
+		for _, rel := range []string{"Library/PrivilegedHelperTools", "Library/LaunchDaemons", "private/var/log"} {
+			if err := os.MkdirAll(filepath.Join(sbRoot, rel), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+		}
+		_ = os.Chmod(filepath.Join(sbRoot, "Library/PrivilegedHelperTools"), os.ModeSticky|0o755)
+		dstScript = filepath.Join(sbRoot, "Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/installed.sh")
+
+		verifier := "set -euo pipefail\n" + strings.Join(verifierLines, "\n")
+		for _, r := range []struct{ old, new string }{
+			{`for d in / /Library /Library/LaunchDaemons /private /private/var /private/var/log; do`, fmt.Sprintf(`for d in %s %s/Library %s/Library/LaunchDaemons %s/private %s/private/var %s/private/var/log; do`, sbRoot, sbRoot, sbRoot, sbRoot, sbRoot, sbRoot)},
+			{`/Library/PrivilegedHelperTools`, filepath.Join(sbRoot, "Library/PrivilegedHelperTools")},
+			{`/usr/bin/install -d -o root -g wheel -m 0755`, `/bin/mkdir -m 0755`},
+			{`/usr/sbin/chown root:wheel "$TMP"`, `/usr/bin/true`},
+			{`"0:0"`, fmt.Sprintf(`"%s:%s"`, uid, gid)},
+			{`"0:0:700:1"`, fmt.Sprintf(`"%s:%s:700:1"`, uid, gid)},
+		} {
+			verifier = strings.ReplaceAll(verifier, r.old, r.new)
+		}
+
+		// (a) Bad digest MUST fail before mv or exec!
+		if out, err := exec.Command("/bin/bash", "-euo", "pipefail", "-c", verifier, "_", srcScript, dstScript, badHex, "--arg1").CombinedOutput(); err == nil {
+			t.Fatalf("bad digest unexpectedly succeeded: %s", out)
+		}
+		if _, err := os.Stat(dstScript); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("bad digest left destination file installed")
+		}
+		if _, err := os.Stat(execLog); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("bad digest executed target script")
+		}
+
+		// (b) Symlink source MUST fail before exec!
+		symSrc := filepath.Join(base, "sym.sh")
+		if err := os.Symlink(srcScript, symSrc); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if out, err := exec.Command("/bin/bash", "-euo", "pipefail", "-c", verifier, "_", symSrc, dstScript, goodSHA).CombinedOutput(); err == nil {
+			t.Fatalf("symlink source unexpectedly succeeded: %s", out)
+		}
+
+		// (c) Valid digest installs 0700 copy, verifies custody+digest, and execs installed target!
+		if out, err := exec.Command("/bin/bash", "-euo", "pipefail", "-c", verifier, "_", srcScript, dstScript, goodSHA, "--ok").CombinedOutput(); err != nil {
+			t.Fatalf("valid verifier failed: %v\n%s", err, out)
+		}
+		gotLog, err := os.ReadFile(execLog)
+		if err != nil || !strings.Contains(string(gotLog), fmt.Sprintf("EXECUTED:%s:--expected-script-sha256 %s --ok", dstScript, goodSHA)) {
+			t.Fatalf("exec log mismatch: err=%v log=%q", err, gotLog)
+		}
+	})
+
+	// 4. Isolated state-machine execution tests for complete, partial, repeated backups,
+	//    pre-bootout validation, and ensure_pflog0_up ordering in BOTH cutover and rollback!
+	t.Run("isolated_cutover_and_rollback_state_machine", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "root")
+		stubBin := filepath.Join(t.TempDir(), "stubs")
+		traceFile := filepath.Join(t.TempDir(), "trace.log")
+		pflogModeFile := filepath.Join(t.TempDir(), "pflog_mode")
+		_ = os.WriteFile(pflogModeFile, []byte("UP"), 0o600)
+
+		for _, rel := range []string{
+			"Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch",
+			"Library/LaunchDaemons",
+			"private/var/log",
+		} {
+			if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+		}
+		// Match real macOS sticky /Library/PrivilegedHelperTools (01755).
+		if err := os.Chmod(filepath.Join(root, "Library/PrivilegedHelperTools"), os.ModeSticky|0o755); err != nil {
+			t.Fatalf("chmod sticky: %v", err)
+		}
+		if err := os.MkdirAll(stubBin, 0o755); err != nil {
+			t.Fatalf("mkdir stubs: %v", err)
+		}
+
+		// Stub codesign, ifconfig, launchctl recording exact invocation order to traceFile.
+		codesignStub := "#!/usr/bin/env bash\nif [[ \"$1\" == \"-dvvv\" ]]; then echo 'Identifier=works.relux.mac-pflog-watch' >&2; fi\nexit 0\n"
+		ifconfigStub := fmt.Sprintf("#!/usr/bin/env bash\necho \"ifconfig $*\" >> %q\nif [[ \"$#\" -eq 1 && \"$1\" == \"pflog0\" ]]; then\n  mode=$(cat %q)\n  if [[ \"$mode\" == \"UP\" ]]; then echo 'pflog0: flags=41<UP,RUNNING> mtu 33152'; else echo 'pflog0: flags=0<> mtu 33152'; fi\nfi\nexit 0\n", traceFile, pflogModeFile)
+		launchctlStub := fmt.Sprintf("#!/usr/bin/env bash\necho \"launchctl $*\" >> %q\nexit 0\n", traceFile)
+		for name, body := range map[string]string{
+			"codesign":  codesignStub,
+			"ifconfig":  ifconfigStub,
+			"launchctl": launchctlStub,
+		} {
+			if err := os.WriteFile(filepath.Join(stubBin, name), []byte(body), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", name, err)
+			}
+		}
+
+		helperDir := filepath.Join(root, "Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch")
+		sbCutover := filepath.Join(helperDir, "pflog-watch-cutover.sh")
+		sbRollback := filepath.Join(helperDir, "pflog-watch-rollback.sh")
+		cutSHA := sandboxScript(t, cutoverPath, sbCutover, root, stubBin)
+		rbSHA := sandboxScript(t, rollbackPath, sbRollback, root, stubBin)
+
+		artDir := t.TempDir()
+		binV1 := filepath.Join(artDir, "bin-v1")
+		binV2 := filepath.Join(artDir, "bin-v2")
+		binV3 := filepath.Join(artDir, "bin-v3")
+		_ = os.WriteFile(binV1, []byte("binary-version-1\n"), 0o755)
+		_ = os.WriteFile(binV2, []byte("binary-version-2\n"), 0o755)
+		_ = os.WriteFile(binV3, []byte("binary-version-3\n"), 0o755)
+		shaV1, shaV2, shaV3 := sha256HexFile(t, binV1), sha256HexFile(t, binV2), sha256HexFile(t, binV3)
+		plistSHA := sha256HexFile(t, plistPath)
+
+		runCut := func(bin, sha string) (string, error) {
+			_ = os.WriteFile(traceFile, nil, 0o600)
+			out, err := exec.Command(sbCutover,
+				"--expected-script-sha256", cutSHA,
+				"--binary", bin, "--expected-sha256", sha,
+				"--plist", plistPath, "--expected-plist-sha256", plistSHA,
+			).CombinedOutput()
+			return string(out), err
+		}
+
+		// (a) Fresh cutover #1 (v1): verify ensure_pflog0_up runs BEFORE launchctl bootstrap!
+		if out, err := runCut(binV1, shaV1); err != nil {
+			t.Fatalf("cutover #1 failed: %v\n%s", err, out)
+		}
+		tr1Bytes, _ := os.ReadFile(traceFile)
+		tr1 := string(tr1Bytes)
+		if idxUp, idxBoot := strings.Index(tr1, "ifconfig pflog0 up"), strings.Index(tr1, "launchctl bootstrap"); idxUp < 0 || idxBoot < 0 || idxUp > idxBoot {
+			t.Fatalf("cutover #1 did not invoke ifconfig pflog0 up before launchctl bootstrap:\n%s", tr1)
+		}
+
+		// (b) Cutover #2 (v2): creates .pre-dir187.bak from v1.
+		if out, err := runCut(binV2, shaV2); err != nil {
+			t.Fatalf("cutover #2 failed: %v\n%s", err, out)
+		}
+		bakBinPath := filepath.Join(helperDir, "mac-pflog-watch.pre-dir187.bak")
+		if got := sha256HexFile(t, bakBinPath); got != shaV1 {
+			t.Fatalf("cutover #2 backup sha=%s, want v1 %s", got, shaV1)
+		}
+
+		// (c) Cutover #3 (repeat cutover to v3): MUST preserve ORIGINAL v1 backup untouched!
+		out3, err := runCut(binV3, shaV3)
+		if err != nil || !strings.Contains(out3, "PRESERVING_EXISTING_PRE_DIR187_BACKUP") {
+			t.Fatalf("cutover #3 repeat failed: err=%v out=%s", err, out3)
+		}
+		if got := sha256HexFile(t, bakBinPath); got != shaV1 {
+			t.Fatalf("repeat cutover clobbered original v1 backup: got %s want %s", got, shaV1)
+		}
+
+		// (d) Rollback --restore-bak with WRONG backup digest MUST fail BEFORE launchctl bootout!
+		_ = os.WriteFile(traceFile, nil, 0o600)
+		if out, err := exec.Command(sbRollback,
+			"--expected-script-sha256", rbSHA,
+			"--restore-bak",
+			"--expected-bak-sha256", badHex,
+			"--expected-bak-plist-sha256", plistSHA,
+		).CombinedOutput(); err == nil {
+			t.Fatalf("rollback with bad backup digest unexpectedly succeeded: %s", out)
+		}
+		trBad, _ := os.ReadFile(traceFile)
+		if strings.Contains(string(trBad), "launchctl bootout") {
+			t.Fatalf("rollback called launchctl bootout BEFORE verifying backup digest:\n%s", trBad)
+		}
+
+		// (e) Rollback --restore-bak when pflog0 fails to come UP MUST abort BEFORE launchctl bootstrap!
+		_ = os.WriteFile(pflogModeFile, []byte("DOWN"), 0o600)
+		_ = os.WriteFile(traceFile, nil, 0o600)
+		if out, err := exec.Command(sbRollback,
+			"--expected-script-sha256", rbSHA,
+			"--restore-bak",
+			"--expected-bak-sha256", shaV1,
+			"--expected-bak-plist-sha256", plistSHA,
+		).CombinedOutput(); err == nil {
+			t.Fatalf("rollback with DOWN pflog0 unexpectedly succeeded: %s", out)
+		}
+		trDown, _ := os.ReadFile(traceFile)
+		if strings.Contains(string(trDown), "launchctl bootstrap") {
+			t.Fatalf("rollback called launchctl bootstrap despite DOWN pflog0:\n%s", trDown)
+		}
+
+		// Re-seed backups for clean restore check with pflog0 UP.
+		_ = os.WriteFile(pflogModeFile, []byte("UP"), 0o600)
+		if out, err := runCut(binV2, shaV2); err != nil {
+			t.Fatalf("re-seed cutover failed: %v\n%s", err, out)
+		}
+		_ = os.WriteFile(traceFile, nil, 0o600)
+		if out, err := exec.Command(sbRollback,
+			"--expected-script-sha256", rbSHA,
+			"--restore-bak",
+			"--expected-bak-sha256", shaV1,
+			"--expected-bak-plist-sha256", plistSHA,
+		).CombinedOutput(); err != nil {
+			t.Fatalf("valid rollback restore failed: %v\n%s", err, out)
+		}
+		trRestBytes, _ := os.ReadFile(traceFile)
+		trRest := string(trRestBytes)
+		idxBootout := strings.Index(trRest, "launchctl bootout")
+		idxUp := strings.Index(trRest, "ifconfig pflog0 up")
+		idxBootstrap := strings.Index(trRest, "launchctl bootstrap")
+		if idxBootout < 0 || idxUp < 0 || idxBootstrap < 0 || !(idxBootout < idxUp && idxUp < idxBootstrap) {
+			t.Fatalf("rollback restore invocation order wrong:\n%s", trRest)
+		}
+		if got := sha256HexFile(t, filepath.Join(helperDir, "mac-pflog-watch")); got != shaV1 {
+			t.Fatalf("restored binary sha=%s, want v1 %s", got, shaV1)
+		}
+
+		// (f) Partial pre-existing install (binary present without plist) MUST fail closed with zero launchctl calls!
+		_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/works.relux.mac-infra.pflog-watch.plist"))
+		if out, err := runCut(binV3, shaV3); err == nil {
+			t.Fatalf("partial pre-existing install unexpectedly succeeded: %s", out)
+		}
+		trPart, _ := os.ReadFile(traceFile)
+		if strings.Contains(string(trPart), "launchctl") {
+			t.Fatalf("partial pre-existing install touched launchctl:\n%s", trPart)
+		}
+	})
 }
 
 func TestZeroExternalRuntimeSurface(t *testing.T) {

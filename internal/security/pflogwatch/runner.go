@@ -14,6 +14,10 @@ import (
 // HealthInterval deadlines (checked on BOTH data reads and idle timeouts),
 // rotations, fatal errors, and clean shutdown.
 func Run(ctx context.Context, cfg Config, reader BPFReader, writer *RotatingWriter, nowFn func() time.Time) error {
+	return runWithLimiter(ctx, cfg, reader, writer, nil, nowFn)
+}
+
+func runWithLimiter(ctx context.Context, cfg Config, reader BPFReader, writer *RotatingWriter, rl *RateLimiter, nowFn func() time.Time) error {
 	if err := ValidateConfig(cfg); err != nil {
 		return err
 	}
@@ -34,7 +38,9 @@ func Run(ctx context.Context, cfg Config, reader BPFReader, writer *RotatingWrit
 		return err
 	}
 
-	rl := NewRateLimiter(cfg)
+	if rl == nil {
+		rl = NewRateLimiter(cfg)
+	}
 	buf := make([]byte, bufLen)
 
 	var (

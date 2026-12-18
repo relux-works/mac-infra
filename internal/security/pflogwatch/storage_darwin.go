@@ -29,7 +29,7 @@ type RotatingWriter struct {
 	rotations uint64
 
 	euid      uint32
-	targetGID int // -1 preserves caller EGID
+	targetGID int // Always >= 0: explicit --group GID or caller EGID when empty.
 	maxBytes  int64
 
 	// Test-only fault injection hooks (nil in production).
@@ -55,9 +55,30 @@ const (
 	schemaHealthStage
 )
 
+const (
+	dropRecordJSONPrefix   = `{"schema":"` + SchemaPFDropsV1 + `",`
+	healthRecordJSONPrefix = `{"schema":"` + SchemaPFHealthV1 + `",`
+)
+
+var dropAllowedKeys = map[string]bool{
+	"schema": true, "run_id": true, "gen": true, "seq": true,
+	"ts": true, "ts_source": true, "iface": true, "dir": true,
+	"action": true, "af": true, "proto": true, "src": true,
+	"dst": true, "sport": true, "dport": true, "rule_nr": true,
+	"subrule_nr": true, "ruleset": true, "reason": true, "suppressed": true,
+}
+
+var healthAllowedKeys = map[string]bool{
+	"schema": true, "run_id": true, "state": true, "started_at": true,
+	"updated_at": true, "iface": true, "active_gen": true, "active_seq": true,
+	"emitted_total": true, "suppressed_iface": true, "suppressed_overflow": true,
+	"bpf_stats_ok": true, "kernel_bpf_recv": true, "kernel_bpf_drop": true,
+	"decode_errors": true, "rotations": true, "last_error": true,
+}
+
 func resolveGroupGID(groupName string) (int, error) {
 	if groupName == "" {
-		return -1, nil
+		return unix.Getegid(), nil
 	}
 	g, err := user.LookupGroup(groupName)
 	if err != nil {
@@ -194,28 +215,35 @@ func checkDirCustody(fd int, path string, euid uint32, isFinal bool) (unix.Stat_
 	return st, nil
 }
 
+type genRange struct {
+	has   bool
+	first uint64
+	last  uint64
+}
+
+type dropScanResult struct {
+	gens        genRange
+	hasTornTail bool
+	truncTo     int64
+}
+
 type leafMeta struct {
 	exists bool
 	st     unix.Stat_t
+	scan   dropScanResult
 }
 
 func checkLeafGID(name string, mode uint16, gid uint32, dirGID uint32, targetGID int) error {
 	egid := uint32(unix.Getegid())
 	switch mode {
 	case 0o640:
-		if targetGID >= 0 {
-			if int(gid) != targetGID {
-				return NewError(CodeUnsafePermissions, fmt.Sprintf("%s has gid %d (want %d)", name, gid, targetGID), nil)
-			}
-			return nil
-		}
-		if gid != egid && gid != dirGID {
-			return NewError(CodeUnsafePermissions, fmt.Sprintf("%s has gid %d (want %d or dir gid %d)", name, gid, egid, dirGID), nil)
+		if targetGID < 0 || int(gid) != targetGID {
+			return NewError(CodeUnsafePermissions, fmt.Sprintf("%s has gid %d (want exact target gid %d)", name, gid, targetGID), nil)
 		}
 		return nil
 	case 0o600:
 		// Newly created 0600 files on Darwin inherit parent dirGID before Fchown;
-		// allow dirGID, caller EGID, or configured targetGID, and reject alien groups.
+		// allow dirGID, caller EGID, or targetGID, and reject alien groups.
 		if gid == dirGID || gid == egid || (targetGID >= 0 && int(gid) == targetGID) {
 			return nil
 		}
@@ -282,68 +310,142 @@ func inspectExistingLeaf(dirFD int, name string, euid uint32, dirGID uint32, tar
 		return leafMeta{}, NewError(CodeStorageError, fmt.Sprintf("%s size %d exceeds limit %d", name, fst.Size, maxSize), nil)
 	}
 
+	var scan dropScanResult
 	if fst.Size > 0 {
-		if err := validateLeafSchema(fd, name, mode, fst.Size, schema); err != nil {
+		scan, err = validateLeafContent(fd, name, mode, fst.Size, schema)
+		if err != nil {
 			return leafMeta{}, err
 		}
 	}
-	return leafMeta{exists: true, st: fst}, nil
+	return leafMeta{exists: true, st: fst, scan: scan}, nil
 }
 
-func validateLeafSchema(fd int, name string, mode uint16, size int64, schema leafSchemaKind) error {
-	const (
-		dropPrefix   = `{"schema":"` + SchemaPFDropsV1 + `",`
-		healthPrefix = `{"schema":"` + SchemaPFHealthV1 + `",`
-	)
+// validateLeafContent validates EVERY record and strict torn-prefix boundary of
+// an existing non-empty leaf file without mutating disk state.
+func validateLeafContent(fd int, name string, mode uint16, size int64, schema leafSchemaKind) (dropScanResult, error) {
 	switch schema {
 	case schemaNone:
-		return nil
+		return dropScanResult{}, nil
 	case schemaDropActive:
-		rec, ok, err := readFirstDropRecord(fd)
-		if err == nil && ok && rec.Schema == SchemaPFDropsV1 && rec.Gen > 0 {
-			return nil
-		}
-		if isTornJSONPrefix(fd, size, MaxRecordBytes, dropPrefix) {
-			return nil
-		}
-		return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt drops file %s", name), err)
+		return scanDropFile(fd, name, size, true, false)
 	case schemaDropBackup:
-		first, okF, errF := readFirstDropRecord(fd)
-		last, okL, errL := readLastCompleteDropRecord(fd, size)
-		if errF != nil || errL != nil || !okF || !okL || first.Schema != SchemaPFDropsV1 || last.Schema != SchemaPFDropsV1 || first.Gen == 0 || last.Gen == 0 || first.Gen > last.Gen {
-			return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt backup file %s", name), firstErr(errF, errL))
-		}
-		return nil
+		return scanDropFile(fd, name, size, false, false)
 	case schemaDropStage:
+		// mac-pflog-watch ALWAYS transitions stages to 0640 BEFORE writing a single byte;
+		// therefore any non-empty 0600 stage is anomalous and MUST fail closed untouched!
 		if mode == 0o600 {
-			rec, ok, err := readFirstDropRecord(fd)
-			if err == nil && ok && rec.Schema == SchemaPFDropsV1 && rec.Gen > 0 {
-				return nil
-			}
-			if isTornJSONPrefix(fd, size, MaxRecordBytes, dropPrefix) {
-				return nil
-			}
-			return NewError(CodeStorageError, fmt.Sprintf("refusing alien 0600 drop stage %s", name), err)
+			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("refusing non-empty 0600 drop stage %s (%d B); preserving untouched", name, size), nil)
 		}
-		first, okF, errF := readFirstDropRecord(fd)
-		last, okL, errL := readLastCompleteDropRecord(fd, size)
-		if errF != nil || errL != nil || !okF || !okL || first.Schema != SchemaPFDropsV1 || last.Schema != SchemaPFDropsV1 || first.Gen == 0 || last.Gen == 0 || first.Gen > last.Gen {
-			return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt 0640 drop stage %s", name), firstErr(errF, errL))
-		}
-		return nil
+		// A 0640 stage is either complete monotonic records (no torn tail) OR a single torn
+		// trigger-record JSON prefix (0 complete lines) from a mid-write pre-swap crash.
+		return scanDropFile(fd, name, size, false, true)
 	case schemaHealth:
-		return validateCompleteHealthFD(fd, name, size)
+		return dropScanResult{}, validateCompleteHealthFD(fd, name, size)
 	case schemaHealthStage:
+		// Same write-order invariant: never write while 0600.
+		if mode == 0o600 {
+			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("refusing non-empty 0600 health stage %s (%d B); preserving untouched", name, size), nil)
+		}
 		if err := validateCompleteHealthFD(fd, name, size); err == nil {
-			return nil
+			return dropScanResult{}, nil
 		}
-		if mode == 0o600 && isTornJSONPrefix(fd, size, MaxHealthBytes, healthPrefix) {
-			return nil
+		raw := make([]byte, size)
+		if _, err := readFullAt(fd, raw, 0); err != nil {
+			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("read health stage %s", name), err)
 		}
-		return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt health stage %s", name), nil)
+		if isValidTornJSONPrefix(raw, MaxHealthBytes, healthRecordJSONPrefix, healthAllowedKeys) {
+			return dropScanResult{}, nil
+		}
+		return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt health stage %s; preserving untouched", name), nil)
 	default:
-		return NewError(CodeStorageError, fmt.Sprintf("unknown schema check for %s", name), nil)
+		return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("unknown schema check for %s", name), nil)
 	}
+}
+
+// scanDropFile streams and validates EVERY record in a drops JSONL file:
+//   - Every complete LF-terminated line MUST be 1..MaxRecordBytes, valid DropRecord JSON,
+//     Schema == SchemaPFDropsV1, Gen > 0, and monotonically non-decreasing (Gen >= prevGen).
+//   - If allowTornTail is true, a trailing non-LF fragment <= MaxRecordBytes is permitted ONLY
+//     if it passes strict syntactic & key-allowlist JSON prefix validation.
+//   - If allowSingleTornPrefixOnly is true, a torn fragment is permitted ONLY when 0 complete
+//     lines precede it (pre-swap single trigger-record mid-write crash).
+func scanDropFile(fd int, name string, size int64, allowTornTail bool, allowSingleTornPrefixOnly bool) (dropScanResult, error) {
+	const chunkSize = 64 * 1024
+	chunk := make([]byte, chunkSize)
+	var (
+		off           int64
+		carry         []byte
+		completeBytes int64
+		res           dropScanResult
+	)
+	for off < size {
+		toRead := size - off
+		if toRead > chunkSize {
+			toRead = chunkSize
+		}
+		n, err := readFullAt(fd, chunk[:toRead], off)
+		if err != nil {
+			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("read %s", name), err)
+		}
+		if n == 0 {
+			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("unexpected short read on %s", name), nil)
+		}
+		off += int64(n)
+		data := chunk[:n]
+
+		for len(data) > 0 {
+			nl := bytes.IndexByte(data, '\n')
+			if nl < 0 {
+				if len(carry)+len(data) > MaxRecordBytes {
+					return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("%s contains line/tail exceeding %d B cap", name, MaxRecordBytes), nil)
+				}
+				carry = append(carry, data...)
+				break
+			}
+			lineLen := len(carry) + nl + 1 // including '\n'
+			if lineLen <= 1 || lineLen > MaxRecordBytes {
+				return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("%s line length %d outside [2, %d]", name, lineLen, MaxRecordBytes), nil)
+			}
+			var line []byte
+			if len(carry) > 0 {
+				line = append(carry, data[:nl]...)
+				carry = carry[:0]
+			} else {
+				line = data[:nl]
+			}
+			var rec DropRecord
+			if err := decodeStrictJSON(line, &rec); err != nil {
+				return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("%s contains corrupt or alien JSON record", name), err)
+			}
+			if rec.Schema != SchemaPFDropsV1 || rec.Gen == 0 {
+				return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("%s contains alien or zero-gen record", name), nil)
+			}
+			if !res.gens.has {
+				res.gens.has = true
+				res.gens.first = rec.Gen
+				res.gens.last = rec.Gen
+			} else {
+				if rec.Gen < res.gens.last {
+					return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("%s has non-monotonic generations (%d after %d)", name, rec.Gen, res.gens.last), nil)
+				}
+				res.gens.last = rec.Gen
+			}
+			completeBytes += int64(lineLen)
+			data = data[nl+1:]
+		}
+	}
+
+	if len(carry) > 0 {
+		permitted := allowTornTail || (allowSingleTornPrefixOnly && !res.gens.has)
+		if !permitted || !isValidTornJSONPrefix(carry, MaxRecordBytes, dropRecordJSONPrefix, dropAllowedKeys) {
+			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("%s contains invalid or disallowed trailing fragment (%d B)", name, len(carry)), nil)
+		}
+		res.hasTornTail = true
+		res.truncTo = completeBytes
+	} else {
+		res.truncTo = size
+	}
+	return res, nil
 }
 
 func validateCompleteHealthFD(fd int, name string, size int64) error {
@@ -352,17 +454,196 @@ func validateCompleteHealthFD(fd int, name string, size int64) error {
 		return NewError(CodeStorageError, fmt.Sprintf("read health file %s", name), err)
 	}
 	var h HealthSnapshot
-	if err := json.Unmarshal(raw, &h); err != nil || h.Schema != SchemaPFHealthV1 {
+	if err := decodeStrictJSON(raw, &h); err != nil || h.Schema != SchemaPFHealthV1 {
 		return NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt health file %s", name), err)
 	}
 	return nil
 }
 
-func firstErr(a, b error) error {
-	if a != nil {
-		return a
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
 	}
-	return b
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		return errors.New("trailing JSON content")
+	}
+	return nil
+}
+
+// isValidTornJSONPrefix deterministically validates that raw is a genuine
+// truncated byte prefix of a flat JSON object produced by encoding/json for
+// DropRecord or HealthSnapshot, rejecting arbitrary garbage after the schema prefix.
+func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowedKeys map[string]bool) bool {
+	if len(raw) == 0 || int64(len(raw)) > maxBytes {
+		return false
+	}
+	for _, b := range raw {
+		if b < 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	s := string(raw)
+	if len(s) <= len(wantPrefix) {
+		return strings.HasPrefix(wantPrefix, s)
+	}
+	if !strings.HasPrefix(s, wantPrefix) {
+		return false
+	}
+
+	const (
+		stKeyStart = iota
+		stKey
+		stColon
+		stValStart
+		stStr
+		stStrEsc
+		stStrU
+		stLit
+		stNumMinus
+		stNumZero
+		stNumDigits
+		stAfterVal
+		stDone
+	)
+	state := stKeyStart
+	var (
+		keyBuf []byte
+		lit    string
+		litPos int
+		uRem   int
+	)
+	for i := len(wantPrefix); i < len(raw); i++ {
+		b := raw[i]
+		switch state {
+		case stKeyStart:
+			if b != '"' {
+				return false
+			}
+			keyBuf = keyBuf[:0]
+			state = stKey
+		case stKey:
+			if b == '"' {
+				if !allowedKeys[string(keyBuf)] {
+					return false
+				}
+				state = stColon
+			} else if (b >= 'a' && b <= 'z') || b == '_' {
+				keyBuf = append(keyBuf, b)
+			} else {
+				return false
+			}
+		case stColon:
+			if b != ':' {
+				return false
+			}
+			state = stValStart
+		case stValStart:
+			switch {
+			case b == '"':
+				state = stStr
+			case b == 't':
+				lit, litPos, state = "true", 1, stLit
+			case b == 'f':
+				lit, litPos, state = "false", 1, stLit
+			case b == 'n':
+				lit, litPos, state = "null", 1, stLit
+			case b == '-':
+				state = stNumMinus
+			case b == '0':
+				state = stNumZero
+			case b >= '1' && b <= '9':
+				state = stNumDigits
+			default:
+				return false
+			}
+		case stStr:
+			if b == '\\' {
+				state = stStrEsc
+			} else if b == '"' {
+				state = stAfterVal
+			}
+		case stStrEsc:
+			switch b {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				state = stStr
+			case 'u':
+				uRem = 4
+				state = stStrU
+			default:
+				return false
+			}
+		case stStrU:
+			isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+			if !isHex {
+				return false
+			}
+			uRem--
+			if uRem == 0 {
+				state = stStr
+			}
+		case stLit:
+			if b != lit[litPos] {
+				return false
+			}
+			litPos++
+			if litPos == len(lit) {
+				state = stAfterVal
+			}
+		case stNumMinus:
+			if b == '0' {
+				state = stNumZero
+			} else if b >= '1' && b <= '9' {
+				state = stNumDigits
+			} else {
+				return false
+			}
+		case stNumZero:
+			if b == ',' {
+				state = stKeyStart
+			} else if b == '}' {
+				state = stDone
+			} else {
+				return false
+			}
+		case stNumDigits:
+			if b >= '0' && b <= '9' {
+				// stay in stNumDigits
+			} else if b == ',' {
+				state = stKeyStart
+			} else if b == '}' {
+				state = stDone
+			} else {
+				return false
+			}
+		case stAfterVal:
+			if b == ',' {
+				state = stKeyStart
+			} else if b == '}' {
+				state = stDone
+			} else {
+				return false
+			}
+		case stDone:
+			return false
+		}
+	}
+	if state == stKey && len(keyBuf) > 0 {
+		prefix := string(keyBuf)
+		matched := false
+		for k := range allowedKeys {
+			if strings.HasPrefix(k, prefix) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 type leafSnapshot struct {
@@ -413,56 +694,6 @@ type recoveryPlan struct {
 	activeGen         uint64
 }
 
-type genRange struct {
-	has   bool
-	first uint64
-	last  uint64
-}
-
-func readGenRangeFD(fd int, size int64) (genRange, error) {
-	if size <= 0 {
-		return genRange{}, nil
-	}
-	first, okF, errF := readFirstDropRecord(fd)
-	last, okL, errL := readLastCompleteDropRecord(fd, size)
-	if errF != nil || errL != nil || !okF || !okL || first.Schema != SchemaPFDropsV1 || last.Schema != SchemaPFDropsV1 || first.Gen == 0 || last.Gen == 0 || first.Gen > last.Gen {
-		return genRange{}, firstErr(errF, errL)
-	}
-	return genRange{has: true, first: first.Gen, last: last.Gen}, nil
-}
-
-// inspectTornTailReadOnly classifies any non-LF trailing fragment on ActiveLogName
-// WITHOUT mutating the file, rejecting fragments > MaxRecordBytes fail-closed.
-func inspectTornTailReadOnly(fd int, size int64) (needTrunc bool, truncTo int64, err error) {
-	if size <= 0 {
-		return false, 0, nil
-	}
-	win := size
-	if win > MaxTailInspectBytes {
-		win = MaxTailInspectBytes
-	}
-	buf := make([]byte, win)
-	startOff := size - win
-	if _, err := readFullAt(fd, buf, startOff); err != nil {
-		return false, 0, NewError(CodeStorageError, "read active tail", err)
-	}
-	if buf[len(buf)-1] == '\n' {
-		return false, size, nil
-	}
-	lastNL := bytes.LastIndexByte(buf, '\n')
-	if lastNL >= 0 {
-		tornLen := len(buf) - (lastNL + 1)
-		if tornLen > MaxRecordBytes {
-			return false, 0, NewError(CodeStorageError, fmt.Sprintf("trailing non-LF fragment (%d B) exceeds max record size", tornLen), nil)
-		}
-		return true, startOff + int64(lastNL+1), nil
-	}
-	if size > MaxRecordBytes {
-		return false, 0, NewError(CodeStorageError, fmt.Sprintf("no newline found in last %d bytes of active log", win), nil)
-	}
-	return true, 0, nil
-}
-
 // planRecoveryUnderLock performs a 100% read-only classification across ALL 6 leaves
 // and validates three-way generation ordering (backup, stage, active) BEFORE any
 // Unlinkat, Renameat, or Ftruncate mutation is permitted.
@@ -475,79 +706,39 @@ func planRecoveryUnderLock(dirFD int, euid uint32, dirGID uint32, targetGID int,
 	var plan recoveryPlan
 	plan.unlinkHealthStage = snap.healthStage.exists
 
-	// 1. Read original BackupLogName generation bounds (read-only).
-	var backupRange genRange
-	if snap.backup.exists && snap.backup.st.Size > 0 {
-		bfd, err := unix.Openat(dirFD, BackupLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "open backup for recovery classification", err)
-		}
-		br, bErr := readGenRangeFD(bfd, snap.backup.st.Size)
-		_ = unix.Close(bfd)
-		if bErr != nil || !br.has {
-			return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "corrupt backup generation bounds", bErr)
-		}
-		backupRange = br
+	backupRange := snap.backup.scan.gens
+	activeRange := snap.active.scan.gens
+	if snap.active.exists && snap.active.scan.hasTornTail {
+		plan.truncateActive = true
+		plan.activeTruncTo = snap.active.scan.truncTo
 	}
 
-	// 2. Inspect ActiveLogName tail and generation bounds (read-only).
-	var activeRange genRange
-	var effectiveActiveSize int64
-	if snap.active.exists && snap.active.st.Size > 0 {
-		afd, err := unix.Openat(dirFD, ActiveLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "open active for recovery classification", err)
-		}
-		needTrunc, truncTo, tErr := inspectTornTailReadOnly(afd, snap.active.st.Size)
-		if tErr != nil {
-			_ = unix.Close(afd)
-			return recoveryPlan{}, leafSnapshot{}, tErr
-		}
-		plan.truncateActive = needTrunc
-		plan.activeTruncTo = truncTo
-		effectiveActiveSize = truncTo
-		if effectiveActiveSize > 0 {
-			ar, aErr := readGenRangeFD(afd, effectiveActiveSize)
-			_ = unix.Close(afd)
-			if aErr != nil || !ar.has {
-				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "corrupt active generation bounds", aErr)
-			}
-			activeRange = ar
-		} else {
-			_ = unix.Close(afd)
-		}
-	}
-
-	// 3. Validate original backup vs active generation ordering BEFORE any stage action.
+	// 1. Validate original backup vs active generation ordering BEFORE any stage action.
 	if backupRange.has && activeRange.has && backupRange.last >= activeRange.first {
 		return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, fmt.Sprintf("backup generation %d is not strictly older than active generation %d; preserving all files untouched", backupRange.last, activeRange.first), nil)
 	}
 
-	// 4. Classify StageLogName (read-only) against both active and original backup bounds.
+	// 2. Classify StageLogName (read-only) against both active and original backup bounds.
 	var effectiveBackupLast uint64
 	if backupRange.has {
 		effectiveBackupLast = backupRange.last
 	}
 	if snap.stage.exists {
-		stageMode := snap.stage.st.Mode & 0o7777
-		if stageMode == 0o600 || snap.stage.st.Size == 0 {
+		if snap.stage.st.Size == 0 {
+			// Empty 0600 or 0640 stage from crash before writeAll/Renameat.
+			plan.stageAction = stageUnlink
+		} else if snap.stage.scan.hasTornTail && !snap.stage.scan.gens.has {
+			// Single torn trigger-record JSON prefix on 0640 stage (mid-write pre-swap crash).
+			if !snap.active.exists || !activeRange.has {
+				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "unclassifiable torn 0640 stage with missing or empty active log; preserving all files untouched", nil)
+			}
 			plan.stageAction = stageUnlink
 		} else {
-			// Non-empty 0640 stage requires a non-empty valid active log to classify ordering;
-			// missing/empty active is ambiguous and MUST fail closed preserving all files untouched!
+			// Complete monotonic 0640 stage records: require non-empty active to establish ordering.
 			if !snap.active.exists || !activeRange.has {
 				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "unclassifiable non-empty 0640 stage with missing or empty active log; preserving all files untouched", nil)
 			}
-			sfd, err := unix.Openat(dirFD, StageLogName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "open stage for recovery classification", err)
-			}
-			stageRange, sErr := readGenRangeFD(sfd, snap.stage.st.Size)
-			_ = unix.Close(sfd)
-			if sErr != nil || !stageRange.has {
-				return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "unclassifiable non-empty 0640 stage file; preserving all files untouched", sErr)
-			}
-
+			stageRange := snap.stage.scan.gens
 			switch {
 			case stageRange.last < activeRange.first:
 				// Case A (post-RENAME_SWAP crash): stage holds retired generation strictly older than active.
@@ -567,7 +758,7 @@ func planRecoveryUnderLock(dirFD int, euid uint32, dirGID uint32, targetGID int,
 		}
 	}
 
-	// 5. Compute resulting activeGen deterministically.
+	// 3. Compute resulting activeGen deterministically.
 	if activeRange.has {
 		plan.activeGen = activeRange.last
 	} else if effectiveBackupLast > 0 {
@@ -992,10 +1183,8 @@ func (w *RotatingWriter) Close() error {
 }
 
 func applyOwnershipAndMode(fd int, euid uint32, targetGID int, mode uint32) error {
-	if targetGID >= 0 {
-		if err := unix.Fchown(fd, int(euid), targetGID); err != nil {
-			return NewError(CodeUnsafePermissions, fmt.Sprintf("fchown %d:%d", euid, targetGID), err)
-		}
+	if err := unix.Fchown(fd, int(euid), targetGID); err != nil {
+		return NewError(CodeUnsafePermissions, fmt.Sprintf("fchown %d:%d", euid, targetGID), err)
 	}
 	if err := unix.Fchmod(fd, mode); err != nil {
 		return NewError(CodeUnsafePermissions, fmt.Sprintf("fchmod %#o", mode), err)
@@ -1054,74 +1243,4 @@ func readFullAt(fd int, buf []byte, off int64) (int, error) {
 		total += n
 	}
 	return total, nil
-}
-
-func readFirstDropRecord(fd int) (DropRecord, bool, error) {
-	buf := make([]byte, MaxTailInspectBytes)
-	n, err := readFullAt(fd, buf, 0)
-	if err != nil {
-		return DropRecord{}, false, err
-	}
-	if n == 0 {
-		return DropRecord{}, false, nil
-	}
-	buf = buf[:n]
-	nl := bytes.IndexByte(buf, '\n')
-	if nl <= 0 {
-		return DropRecord{}, false, errors.New("missing newline in first record")
-	}
-	var rec DropRecord
-	if err := json.Unmarshal(buf[:nl], &rec); err != nil {
-		return DropRecord{}, false, err
-	}
-	return rec, true, nil
-}
-
-func readLastCompleteDropRecord(fd int, size int64) (DropRecord, bool, error) {
-	if size <= 0 {
-		return DropRecord{}, false, nil
-	}
-	win := size
-	if win > MaxTailInspectBytes {
-		win = MaxTailInspectBytes
-	}
-	buf := make([]byte, win)
-	n, err := readFullAt(fd, buf, size-win)
-	if err != nil {
-		return DropRecord{}, false, err
-	}
-	buf = buf[:n]
-	end := bytes.LastIndexByte(buf, '\n')
-	if end <= 0 {
-		return DropRecord{}, false, errors.New("no complete JSONL record in tail")
-	}
-	prev := bytes.LastIndexByte(buf[:end], '\n')
-	if prev < 0 && size > win {
-		return DropRecord{}, false, errors.New("last JSONL record exceeds tail inspect window")
-	}
-	line := buf[prev+1 : end]
-	var rec DropRecord
-	if err := json.Unmarshal(line, &rec); err != nil {
-		return DropRecord{}, false, err
-	}
-	return rec, true, nil
-}
-
-func isTornJSONPrefix(fd int, size int64, maxBytes int64, wantPrefix string) bool {
-	if size <= 0 || size > maxBytes {
-		return false
-	}
-	buf := make([]byte, size)
-	n, err := readFullAt(fd, buf, 0)
-	if err != nil || int64(n) != size {
-		return false
-	}
-	if bytes.IndexByte(buf, '\n') >= 0 {
-		return false
-	}
-	s := string(buf)
-	if len(s) < len(wantPrefix) {
-		return strings.HasPrefix(wantPrefix, s)
-	}
-	return strings.HasPrefix(s, wantPrefix)
 }
