@@ -834,8 +834,14 @@ The selected llama-server binary is a trusted input and is not sandboxed or
 hash-pinned. The watcher's inherited environment is also a trusted input to
 its own runtime. Collector children receive only `PATH=/usr/bin:/bin`
 and `LANG=C`; llama-server receives an empty environment, so inherited loader
-and `LLAMA_ARG_*` settings cannot steer it. The watcher does not guarantee all
-filesystem/network side effects of an arbitrary trusted backend executable.
+and `LLAMA_ARG_*` settings cannot steer it. The child is launched with explicit
+bounded context/slot flags (`--ctx-size 2048 --batch-size 2048 --ubatch-size
+512 --parallel 1`) so Apple Silicon Metal keeps steady-state RSS around ~1 GiB
+(~330 MB physical footprint) instead of allocating the model's full 32K
+training context (~5 GiB RSS) while preserving ~21 ms embedding latency and
+cosine parity (CPU-only `--n-gpu-layers 0 --device none` roughly doubles RSS
+and regresses latency 6-11x on unified memory). The watcher does not guarantee
+all filesystem/network side effects of an arbitrary trusted backend executable.
 
 Raw peer IPs are never emitted or persisted. IPv4 peers become `/24`, IPv6
 peers `/64`; classes are `lan`, `tailnet` (`100.64/10`,
@@ -976,12 +982,15 @@ Measured on 2026-10-19 on the host (M1 Max, Metal, same build and model):
 real events the accuracy is still unmeasured.
 
 [Example LaunchAgent](../assets/works.relux.mac-firewall-watch.plist) is
-**documentation only**, with `ProcessType=Background`, `KeepAlive`, and logs in
-the state dir. Replace all placeholder paths; create the private state dir
-and private stdout/stderr log files before any manual installation. Launchd's
-stdout/stderr logs are separate from bounded event retention and need their
-own operator log rotation. No installation/load/start command is provided or
-executed by the watch CLI.
+**documentation only**, with `ProcessType=Standard`, `KeepAlive`, and logs in
+the state dir. `ProcessType=Standard` is required on macOS 27.3+ because
+`ProcessType=Background` starves `libggml-metal.so` `MTLCompilerScheduler` QoS
+(stalling `llama-server` startup past 120s and crash-looping the watcher),
+whereas `Standard` binds `llm.sock` in under a second. Replace all placeholder
+paths; create the private state dir and private stdout/stderr log files before
+any manual installation. Launchd's stdout/stderr logs are separate from bounded
+event retention and need their own operator log rotation. No
+installation/load/start command is provided or executed by the watch CLI.
 
 ## Netfilter kill path (operator CLI)
 

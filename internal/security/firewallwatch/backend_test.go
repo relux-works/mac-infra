@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -508,5 +511,159 @@ func TestModelSameDescriptor(t *testing.T) {
 	loaded, e := os.ReadFile(filepath.Join(c.StateDir, "model.loaded"))
 	if e != nil || string(loaded) != "model" {
 		t.Fatal("unchecked replacement loaded", string(loaded), e)
+	}
+}
+
+// backendCommand always pins explicit bounded context, batch, micro-batch, and
+// single-slot flags and never inherits LLAMA_ARG_* overrides.
+func TestBackendCommandBoundsLlamaServerResources(t *testing.T) {
+	t.Setenv("LLAMA_ARG_CTX_SIZE", "32768")
+	t.Setenv("LLAMA_ARG_N_PARALLEL", "8")
+	t.Setenv("LLAMA_ARG_BATCH", "8192")
+	c := testConfig(t)
+	f, e := os.Create(c.Model)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+
+	cmd := backendCommand(context.Background(), c, f)
+	if cmd.Env == nil || len(cmd.Env) != 0 {
+		t.Fatalf("backendCommand must pass non-nil empty env, got %#v", cmd.Env)
+	}
+	flagVals := map[string]string{}
+	hasOffline := false
+	for i := 1; i < len(cmd.Args); i++ {
+		if cmd.Args[i] == "--offline" {
+			hasOffline = true
+			continue
+		}
+		if strings.HasPrefix(cmd.Args[i], "-") && i+1 < len(cmd.Args) && !strings.HasPrefix(cmd.Args[i+1], "-") {
+			flagVals[cmd.Args[i]] = cmd.Args[i+1]
+			i++
+		}
+	}
+	if !hasOffline {
+		t.Fatalf("missing --offline in %q", cmd.Args)
+	}
+	for flag, want := range map[string]string{
+		"--host":        c.SocketPath(),
+		"--pooling":     "last",
+		"--ctx-size":    "2048",
+		"--batch-size":  "2048",
+		"--ubatch-size": "512",
+		"--parallel":    "1",
+		"-m":            "/dev/fd/3",
+	} {
+		got, ok := flagVals[flag]
+		if !ok || got != want {
+			t.Fatalf("backendCommand flag %s=%q (present=%t), want %q (argv=%q)", flag, got, ok, want, cmd.Args)
+		}
+	}
+	// Negative bounds: ctx/batch/ubatch/parallel must be strictly positive bounded integers (never 0 or -1).
+	for _, flag := range []string{"--ctx-size", "--batch-size", "--ubatch-size", "--parallel"} {
+		n, err := strconv.Atoi(flagVals[flag])
+		if err != nil || n <= 0 {
+			t.Fatalf("backendCommand %s=%q must be a positive bounded integer", flag, flagVals[flag])
+		}
+	}
+	ctxN, _ := strconv.Atoi(flagVals["--ctx-size"])
+	batchN, _ := strconv.Atoi(flagVals["--batch-size"])
+	ubatchN, _ := strconv.Atoi(flagVals["--ubatch-size"])
+	if ctxN > 4096 || batchN > ctxN || ubatchN > batchN {
+		t.Fatalf("unexpected llama-server resource bounds: ctx=%d batch=%d ubatch=%d", ctxN, batchN, ubatchN)
+	}
+}
+
+// LaunchAgent template and firewall reference doc must specify ProcessType=Standard
+// (never Background, which starves macOS 27.3 MTLCompilerScheduler QoS).
+func TestFirewallWatchLaunchAgentTemplateAndDocs(t *testing.T) {
+	plistPath := filepath.Join("..", "..", "..", "agents", "skills", "mac-infra", "assets", "works.relux.mac-firewall-watch.plist")
+	docPath := filepath.Join("..", "..", "..", "agents", "skills", "mac-infra", "references", "firewall.md")
+
+	plistBytes, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read plist template: %v", err)
+	}
+	plistText := string(plistBytes)
+	if strings.Contains(plistText, "<string>Background</string>") {
+		t.Fatalf("plist template must not use ProcessType=Background:\n%s", plistText)
+	}
+	if !strings.Contains(plistText, "MTLCompilerScheduler") || !strings.Contains(plistText, "27.3") {
+		t.Fatalf("plist template must document macOS 27.3 MTLCompilerScheduler QoS starvation:\n%s", plistText)
+	}
+
+	// Parse top-level plist <dict> key/string pairs strictly with encoding/xml.
+	dec := xml.NewDecoder(strings.NewReader(plistText))
+	dictVals := map[string]string{}
+	inDict := false
+	pendingKey := ""
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("invalid XML in plist template: %v", err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch se.Name.Local {
+		case "dict":
+			inDict = true
+		case "key":
+			if !inDict {
+				continue
+			}
+			var k string
+			if err := dec.DecodeElement(&k, &se); err != nil {
+				t.Fatalf("decode plist key: %v", err)
+			}
+			pendingKey = k
+		case "string":
+			if inDict && pendingKey != "" {
+				var v string
+				if err := dec.DecodeElement(&v, &se); err != nil {
+					t.Fatalf("decode plist string for %s: %v", pendingKey, err)
+				}
+				dictVals[pendingKey] = v
+				pendingKey = ""
+			}
+		default:
+			if inDict && pendingKey != "" && se.Name.Local != "plist" {
+				pendingKey = ""
+			}
+		}
+	}
+	if dictVals["Label"] != "works.relux.mac-firewall-watch" {
+		t.Fatalf("plist Label=%q, want works.relux.mac-firewall-watch", dictVals["Label"])
+	}
+	if dictVals["ProcessType"] != "Standard" {
+		t.Fatalf("plist ProcessType=%q, want Standard", dictVals["ProcessType"])
+	}
+
+	// Verify native Apple plist syntax via plutil -lint when present on macOS.
+	if plutil, err := exec.LookPath("plutil"); err == nil {
+		out, err := exec.Command(plutil, "-lint", plistPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("plutil -lint %s failed: %v (%s)", plistPath, err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	docBytes, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("read firewall.md: %v", err)
+	}
+	docText := string(docBytes)
+	if !strings.Contains(docText, "with `ProcessType=Standard`") {
+		t.Fatalf("firewall.md must document ProcessType=Standard for the example LaunchAgent")
+	}
+	if strings.Contains(docText, "with `ProcessType=Background`") {
+		t.Fatalf("firewall.md must not prescribe ProcessType=Background for the example LaunchAgent")
+	}
+	if !strings.Contains(docText, "MTLCompilerScheduler") || !strings.Contains(docText, "--ctx-size 2048") {
+		t.Fatalf("firewall.md must document MTLCompilerScheduler starvation and bounded --ctx-size 2048")
 	}
 }

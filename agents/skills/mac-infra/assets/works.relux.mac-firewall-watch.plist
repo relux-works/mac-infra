@@ -14,7 +14,10 @@
     <string>watch</string><string>run</string>
     <string>--config</string><string>/ABSOLUTE/firewall-watch.json</string>
   </array>
-  <key>ProcessType</key><string>Background</string>
+  <!-- ProcessType=Standard is required on macOS 27.3+: ProcessType=Background
+       starves libggml-metal.so MTLCompilerScheduler QoS (>120s startup timeout
+       and llama-server crash-loop), whereas Standard binds llm.sock in <1s. -->
+  <key>ProcessType</key><string>Standard</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>/ABSOLUTE/state/watch.stdout.log</string>

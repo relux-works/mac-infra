@@ -155,8 +155,32 @@ func checkModel(ctx context.Context, c Config) (*os.File, error) {
 	}
 	return f, nil
 }
+// Explicit llama-server context/batch/slot bounds prevent the embedding model
+// from allocating its full native 32K training context (~5 GiB RSS on Metal)
+// while fitting 8-item pool init batches and large sanitized items with ~1 GiB
+// steady-state RSS (~330 MB physical footprint), ~21 ms p50 latency, and
+// cosine parity.
+const (
+	llamaCtxSize    = "2048"
+	llamaBatchSize  = "2048"
+	llamaUBatchSize = "512"
+	llamaParallel   = "1"
+)
+
 func backendCommand(ctx context.Context, c Config, f *os.File) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, c.LlamaServer, "--offline", "--host", c.SocketPath(), "--embedding", "--pooling", "last", "-m", "/dev/fd/3")
+	cmd := exec.CommandContext(
+		ctx,
+		c.LlamaServer,
+		"--offline",
+		"--host", c.SocketPath(),
+		"--embedding",
+		"--pooling", "last",
+		"--ctx-size", llamaCtxSize,
+		"--batch-size", llamaBatchSize,
+		"--ubatch-size", llamaUBatchSize,
+		"--parallel", llamaParallel,
+		"-m", "/dev/fd/3",
+	)
 	cmd.ExtraFiles = []*os.File{f}
 	cmd.Env = []string{}
 	return cmd

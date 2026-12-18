@@ -411,7 +411,18 @@ func TestReviewChildCommands(t *testing.T) {
 	}
 	defer f.Close()
 	cmd := backendCommand(ctx, c, f)
-	want := []string{c.LlamaServer, "--offline", "--host", c.SocketPath(), "--embedding", "--pooling", "last", "-m", "/dev/fd/3"}
+	want := []string{
+		c.LlamaServer,
+		"--offline",
+		"--host", c.SocketPath(),
+		"--embedding",
+		"--pooling", "last",
+		"--ctx-size", "2048",
+		"--batch-size", "2048",
+		"--ubatch-size", "512",
+		"--parallel", "1",
+		"-m", "/dev/fd/3",
+	}
 	if !reflect.DeepEqual(cmd.Args, want) || cmd.Env == nil || len(cmd.Env) != 0 || len(cmd.ExtraFiles) != 1 || cmd.ExtraFiles[0] != f {
 		t.Fatalf("unsafe backend: argv=%q env=%q fds=%v", cmd.Args, cmd.Env, cmd.ExtraFiles)
 	}
