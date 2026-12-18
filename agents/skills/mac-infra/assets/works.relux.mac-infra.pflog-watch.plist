@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Attended installation template for works.relux.mac-infra.pflog-watch.
+     Install only via reviewed scripts/pflog-watch-cutover.sh after verifying
+     installed binary and plist SHA-256 digests and root:wheel directory custody.
+     pflog0 must be provisioned by root (ifconfig pflog0 create && ifconfig pflog0 up)
+     during attended cutover or PF boot setup; mac-pflog-watch is strictly read-only.
+     No StandardOutPath/StandardErrorPath file redirection is configured so launchd
+     never opens an unverified or unbounded diagnostic file on disk. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>works.relux.mac-infra.pflog-watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/mac-pflog-watch</string>
+    <string>run</string>
+    <string>--iface</string>
+    <string>pflog0</string>
+    <string>--out-dir</string>
+    <string>/private/var/log</string>
+    <string>--group</string>
+    <string>staff</string>
+    <string>--max-bytes</string>
+    <string>5242880</string>
+    <string>--tun-rate-per-sec</string>
+    <string>20</string>
+    <string>--tun-burst</string>
+    <string>60</string>
+    <string>--other-rate-per-sec</string>
+    <string>40</string>
+    <string>--other-burst</string>
+    <string>180</string>
+    <string>--rate-per-sec</string>
+    <string>20</string>
+    <string>--burst</string>
+    <string>60</string>
+    <string>--read-timeout</string>
+    <string>500ms</string>
+    <string>--health-interval</string>
+    <string>30s</string>
+  </array>
+  <key>UserName</key>
+  <string>root</string>
+  <key>GroupName</key>
+  <string>wheel</string>
+  <key>Umask</key>
+  <integer>23</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+</dict>
+</plist>

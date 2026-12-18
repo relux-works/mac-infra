@@ -266,6 +266,42 @@ func TestSetupAndDeinitIncludeCameraCapture(t *testing.T) {
 	t.Fatal("deinit.sh removal list omits mac-camera-capture")
 }
 
+// Claim: mac-pflog-watch is selectable, built with common flags, ad-hoc signed with
+// works.relux.mac-pflog-watch, published, linked, reported, and removed by deinit
+// without executing live launchctl commands.
+func TestSetupAndDeinitIncludePFLOGWatch(t *testing.T) {
+	setup, err := os.ReadFile("setup.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(setup)
+	if strings.Count(src, `"mac-pflog-watch"`) < 2 {
+		t.Fatal("setup.sh must list mac-pflog-watch in both ALL_BINARIES and BUILT_BINARIES")
+	}
+	for _, want := range []string{
+		`if selected mac-pflog-watch; then`,
+		`go -C "$PROJECT_ROOT" build -trimpath -ldflags "$LDFLAGS" -o "$STAGE_DIR/mac-pflog-watch" ./cmd/mac-pflog-watch`,
+		`/usr/bin/codesign --force --sign - --identifier works.relux.mac-pflog-watch "$STAGE_DIR/mac-pflog-watch"`,
+		`/usr/bin/codesign --verify --strict "$STAGE_DIR/mac-pflog-watch"`,
+		`ln -sf "$BUILD_DIR/mac-pflog-watch" "$BIN_DIR/mac-pflog-watch"`,
+		`echo "  $BIN_DIR/mac-pflog-watch -> $BUILD_DIR/mac-pflog-watch"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("setup.sh missing %q", want)
+		}
+	}
+	deinit, err := os.ReadFile("deinit.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(deinit), "\n") {
+		if strings.HasPrefix(line, "rm -f ") && strings.Contains(line, `"$BIN_DIR/mac-pflog-watch"`) {
+			return
+		}
+	}
+	t.Fatal("deinit.sh removal list omits mac-pflog-watch")
+}
+
 // Missing heartbeat CLI refuses deinit before deleting the installed netnone
 // link or the heartbeat plist. The fake-backed success case is the control.
 func TestDeinitRefusesMissingHeartbeatCLI(t *testing.T) {

@@ -107,6 +107,7 @@ ALL_BINARIES=(
   "mac-netnone"
   "mac-java-truststore"
   "mac-firewall"
+  "mac-pflog-watch"
   "mac-camera-capture"
   "mac-keyvault"
   "mac-keyvault-kek"
@@ -337,6 +338,12 @@ if selected mac-firewall; then
   echo "Building mac-firewall..."
   go -C "$PROJECT_ROOT" build -trimpath -ldflags "$LDFLAGS" -o "$STAGE_DIR/mac-firewall" ./cmd/mac-firewall
 fi
+if selected mac-pflog-watch; then
+  echo "Building mac-pflog-watch..."
+  go -C "$PROJECT_ROOT" build -trimpath -ldflags "$LDFLAGS" -o "$STAGE_DIR/mac-pflog-watch" ./cmd/mac-pflog-watch
+  /usr/bin/codesign --force --sign - --identifier works.relux.mac-pflog-watch "$STAGE_DIR/mac-pflog-watch"
+  /usr/bin/codesign --verify --strict "$STAGE_DIR/mac-pflog-watch"
+fi
 if selected mac-camera-capture; then
   echo "Building mac-camera-capture..."
   go -C "$PROJECT_ROOT" build -trimpath -ldflags "$LDFLAGS" -o "$STAGE_DIR/mac-camera-capture" ./cmd/mac-camera-capture
@@ -388,6 +395,7 @@ BUILT_BINARIES=(
   "mac-netnone"
   "mac-java-truststore"
   "mac-firewall"
+  "mac-pflog-watch"
   "mac-camera-capture"
 )
 SELECTED_BUILDS=()
@@ -491,6 +499,9 @@ fi
 if selected mac-firewall; then
   ln -sf "$BUILD_DIR/mac-firewall" "$BIN_DIR/mac-firewall"
 fi
+if selected mac-pflog-watch; then
+  ln -sf "$BUILD_DIR/mac-pflog-watch" "$BIN_DIR/mac-pflog-watch"
+fi
 if selected mac-camera-capture; then
   ln -sf "$BUILD_DIR/mac-camera-capture" "$BIN_DIR/mac-camera-capture"
 fi
@@ -571,6 +582,9 @@ if selected mac-java-truststore; then
 fi
 if selected mac-firewall; then
   echo "  $BIN_DIR/mac-firewall -> $BUILD_DIR/mac-firewall"
+fi
+if selected mac-pflog-watch; then
+  echo "  $BIN_DIR/mac-pflog-watch -> $BUILD_DIR/mac-pflog-watch"
 fi
 if selected mac-camera-capture; then
   echo "  $BIN_DIR/mac-camera-capture -> $BUILD_DIR/mac-camera-capture"
