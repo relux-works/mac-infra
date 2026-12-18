@@ -1,13 +1,20 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Attended root rollback script for works.relux.mac-infra.pflog-watch.
 # Never run unattended and NEVER execute directly from /tmp or an unverified
 # user working tree. Elevate ONLY through the SIP-protected macOS pre-elevation
-# verifier below, which checks all ancestors, installs a root-owned 0700 stage
-# copy, verifies custody, 0 ACLs, and SHA-256 AS ROOT before installing and
-# exec'ing the protected script in the same root process:
+# verifier below, which binds the destination to the canonical protected path,
+# checks all ancestors, installs a root-owned 0700 stage copy, verifies custody,
+# 0 ACLs, and SHA-256 AS ROOT before installing and exec'ing the protected
+# script in the same root process:
 #
 #   sudo /bin/bash -euo pipefail -c '
+#     export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 #     SRC="$1"; DST="$2"; WANT_SHA="$3"; shift 3
+#     case "$DST" in
+#       /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-cutover.sh|\
+#       /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-rollback.sh) ;;
+#       *) exit 1 ;;
+#     esac
 #     for d in / /Library /Library/LaunchDaemons /private /private/var /private/var/log; do
 #       [[ -d "$d" && ! -L "$d" ]] || exit 1
 #       [[ "$(/usr/bin/stat -f "%u:%g" "$d")" == "0:0" ]] || exit 1
@@ -48,6 +55,7 @@
 # Applies full ancestor, ACL, ownership, digest, codesign, and pflog0 UP parity
 # checks BEFORE unloading or mutating the running service. Never mutates PF rules.
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 readonly LABEL="works.relux.mac-infra.pflog-watch"
 readonly HELPER_PARENT="/Library/PrivilegedHelperTools/works.relux.mac-infra"
@@ -64,12 +72,10 @@ EXPECTED_BAK_PLIST_SHA=""
 
 usage() {
   cat >&2 <<EOF
-Usage:
-  Remove install cleanly:
-    sudo ${CANONICAL_SCRIPT} --expected-script-sha256 HEX64
-  Restore verified pre-dir187 backup (requires explicit digests):
-    sudo ${CANONICAL_SCRIPT} --expected-script-sha256 HEX64 \\
-      --restore-bak --expected-bak-sha256 HEX64 --expected-bak-plist-sha256 HEX64
+Elevate ONLY via the SIP-protected root pre-elevation verifier documented in the header of this script,
+forwarding required flags:
+  Remove:  --expected-script-sha256 HEX64
+  Restore: --expected-script-sha256 HEX64 --restore-bak --expected-bak-sha256 HEX64 --expected-bak-plist-sha256 HEX64
 EOF
   exit 2
 }
@@ -110,7 +116,7 @@ SELF_SHA="$(/usr/bin/shasum -a 256 "$SELF_PATH" | /usr/bin/awk '{print $1}')"
   exit 1
 }
 
-[[ "$(id -u)" -eq 0 ]] || { echo "must run as root under attended sudo" >&2; exit 1; }
+[[ "$(/usr/bin/id -u)" -eq 0 ]] || { echo "must run as root under attended sudo" >&2; exit 1; }
 [[ "$SELF_PATH" == "$CANONICAL_SCRIPT" ]] || {
   echo "refusing elevated execution outside canonical protected path ($CANONICAL_SCRIPT): got $SELF_PATH" >&2
   exit 1

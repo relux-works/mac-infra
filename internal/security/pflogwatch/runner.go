@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -175,6 +176,10 @@ func runWithLimiter(ctx context.Context, cfg Config, reader BPFReader, writer *R
 				}
 				willRotate := writer.WillRotate(len(line))
 				if willRotate {
+					if curGen == math.MaxUint64 {
+						fatalErr = NewError(CodeStorageError, "generation counter exhausted (MaxUint64)", nil)
+						return
+					}
 					rec.Gen = curGen + 1
 					line, mErr = marshalRecordLine(rec)
 					if mErr != nil {

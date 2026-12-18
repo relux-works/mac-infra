@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -172,7 +173,14 @@ func TestRotatingWriterCustodyAndPreflightZeroMutation(t *testing.T) {
 	gen3Line := makeTestDropLine(t, "pflog-run1", 3, 1, "utun233")
 	middleAlienStage := bytes.Join([][]byte{gen2Line, alienPayload, gen2Line}, nil)
 	nonMonoStage := bytes.Join([][]byte{gen2Line, gen3Line, gen2Line}, nil)
+	trailingByteStage := append(append([]byte(nil), bytes.TrimSuffix(gen2Line, []byte{'\n'})...), 'x', '\n')
+	trailingTruncStage := append(append([]byte(nil), bytes.TrimSuffix(gen2Line, []byte{'\n'})...), []byte(`{"trunc`+"\n")...)
+	trailingByteHealth := append(bytes.TrimSuffix(makeTestHealthJSON(t, "pflog-h", 1), []byte{'\n'}), 'x', '\n')
 	badHealthPrefix := []byte(`{"schema":"mac-bastion.pf-drops-health/v1",NOT_VALID_JSON`)
+	closedBadHealthObj := []byte(`{"schema":"mac-bastion.pf-drops-health/v1","active_gen":"bad"}`)
+	closedZeroGenDrop := []byte(`{"schema":"mac-bastion.pf-drops/v1","gen":0}`)
+	invalidUTF8Drop := append([]byte(`{"schema":"mac-bastion.pf-drops/v1","run_id":"`), 0xff)
+	surrogateUTF8Drop := append([]byte(`{"schema":"mac-bastion.pf-drops/v1","run_id":"`), 0xed, 0xa0)
 	badDropPrefix := []byte(`{"schema":"mac-bastion.pf-drops/v1",NOT_VALID_JSON`)
 
 	for _, tc := range []struct {
@@ -185,15 +193,28 @@ func TestRotatingWriterCustodyAndPreflightZeroMutation(t *testing.T) {
 		{"alien_active", ActiveLogName, 0o640, alienPayload, nil},
 		{"alien_backup", BackupLogName, 0o640, alienPayload, nil},
 		{"alien_health", HealthFileName, 0o640, alienPayload, nil},
+		{"trailing_byte_health", HealthFileName, 0o640, trailingByteHealth, nil},
 		{"alien_health_stage_0640", HealthStageName, 0o640, alienPayload, nil},
 		{"bad_prefix_health_stage_0640", HealthStageName, 0o640, badHealthPrefix, nil},
+		{"closed_bad_health_stage_0640", HealthStageName, 0o640, closedBadHealthObj, nil},
 		{"bad_prefix_active_0640", ActiveLogName, 0o640, badDropPrefix, nil},
+		{"closed_zero_gen_active_0640", ActiveLogName, 0o640, closedZeroGenDrop, nil},
+		{"invalid_utf8_0xff_active_0640", ActiveLogName, 0o640, invalidUTF8Drop, nil},
+		{"surrogate_utf8_active_0640", ActiveLogName, 0o640, surrogateUTF8Drop, nil},
 		{"nonempty_health_stage_0600", HealthStageName, 0o600, makeTestHealthJSON(t, "pflog-h", 1), nil},
 		{"nonempty_drop_stage_0600_valid", StageLogName, 0o600, gen1Line, func(dir string) {
 			writeTestFixtureFile(t, filepath.Join(dir, ActiveLogName), gen3Line, 0o640)
 			writeTestFixtureFile(t, filepath.Join(dir, BackupLogName), gen2Line, 0o640)
 		}},
 		{"alien_drop_stage_0640", StageLogName, 0o640, alienPayload, nil},
+		{"trailing_byte_stage_0640", StageLogName, 0o640, trailingByteStage, func(dir string) {
+			writeTestFixtureFile(t, filepath.Join(dir, ActiveLogName), gen3Line, 0o640)
+			writeTestFixtureFile(t, filepath.Join(dir, BackupLogName), gen1Line, 0o640)
+		}},
+		{"trailing_trunc_stage_0640", StageLogName, 0o640, trailingTruncStage, func(dir string) {
+			writeTestFixtureFile(t, filepath.Join(dir, ActiveLogName), gen3Line, 0o640)
+			writeTestFixtureFile(t, filepath.Join(dir, BackupLogName), gen1Line, 0o640)
+		}},
 		{"middle_alien_drop_stage_0640", StageLogName, 0o640, middleAlienStage, func(dir string) {
 			writeTestFixtureFile(t, filepath.Join(dir, ActiveLogName), gen3Line, 0o640)
 			writeTestFixtureFile(t, filepath.Join(dir, BackupLogName), gen1Line, 0o640)
@@ -224,29 +245,42 @@ func TestRotatingWriterCustodyAndPreflightZeroMutation(t *testing.T) {
 	}
 
 	// 6. Strict torn-JSON prefix validator: every byte prefix 1..len-1 of real DropRecord & HealthSnapshot
-	//    passes, while invalid syntax, unknown keys, or trailing garbage after '}' are rejected.
+	//    (and genuine truncated UTF-8 multi-byte rune at EOF) passes, while invalid syntax, mistyped values,
+	//    closed invalid objects, unknown keys, invalid UTF-8 (0xff/surrogates), or trailing garbage are rejected.
 	realDrop := bytes.TrimSuffix(makeTestDropLine(t, "pflog-prefix-test", 4, 9, "utun233"), []byte{'\n'})
 	for i := 1; i < len(realDrop); i++ {
-		if !isValidTornJSONPrefix(realDrop[:i], MaxRecordBytes, dropRecordJSONPrefix, dropAllowedKeys) {
+		if !isValidTornJSONPrefix(realDrop[:i], MaxRecordBytes, dropRecordJSONPrefix, dropAllowedKeys, validateClosedDropTail) {
 			t.Fatalf("real DropRecord prefix[:%d] erroneously rejected: %q", i, realDrop[:i])
 		}
 	}
 	realHealth := bytes.TrimSuffix(makeTestHealthJSON(t, "pflog-prefix-test", 4), []byte{'\n'})
 	for i := 1; i < len(realHealth); i++ {
-		if !isValidTornJSONPrefix(realHealth[:i], MaxHealthBytes, healthRecordJSONPrefix, healthAllowedKeys) {
+		if !isValidTornJSONPrefix(realHealth[:i], MaxHealthBytes, healthRecordJSONPrefix, healthAllowedKeys, nil) {
 			t.Fatalf("real HealthSnapshot prefix[:%d] erroneously rejected: %q", i, realHealth[:i])
 		}
+	}
+	// Genuine truncated UTF-8 sequence at EOF (first 2 bytes of 3-byte '€' U+20AC = E2 82 AC) MUST pass.
+	validTruncUTF8 := append([]byte(`{"schema":"mac-bastion.pf-drops/v1","run_id":"`), 0xe2, 0x82)
+	if !isValidTornJSONPrefix(validTruncUTF8, MaxRecordBytes, dropRecordJSONPrefix, dropAllowedKeys, validateClosedDropTail) {
+		t.Fatalf("genuine truncated UTF-8 prefix erroneously rejected")
 	}
 	for _, bad := range [][]byte{
 		[]byte(`{"schema":"mac-bastion.pf-drops-health/v1",NOT_VALID_JSON`),
 		[]byte(`{"schema":"mac-bastion.pf-drops-health/v1","alien_key":1`),
+		[]byte(`{"schema":"mac-bastion.pf-drops-health/v1","active_gen":"bad"}`),
+		[]byte(`{"schema":"mac-bastion.pf-drops-health/v1","active_gen":"bad`),
 		[]byte(`{"schema":"mac-bastion.pf-drops-health/v1","bpf_stats_ok":truex`),
 		[]byte(`{"schema":"mac-bastion.pf-drops-health/v1","active_gen":123abc`),
+		append([]byte(`{"schema":"mac-bastion.pf-drops-health/v1","last_error":"`), 0xff),
+		append([]byte(`{"schema":"mac-bastion.pf-drops-health/v1","last_error":"`), 0xed, 0xa0),
 		append(append([]byte(nil), realHealth...), 'x'),
 	} {
-		if isValidTornJSONPrefix(bad, MaxHealthBytes, healthRecordJSONPrefix, healthAllowedKeys) {
+		if isValidTornJSONPrefix(bad, MaxHealthBytes, healthRecordJSONPrefix, healthAllowedKeys, nil) {
 			t.Fatalf("invalid health prefix erroneously accepted: %q", bad)
 		}
+	}
+	if isValidTornJSONPrefix(closedZeroGenDrop, MaxRecordBytes, dropRecordJSONPrefix, dropAllowedKeys, validateClosedDropTail) {
+		t.Fatalf("closed zero-gen drop object erroneously accepted as torn prefix")
 	}
 
 	// 7. Empty --group resolves strictly to exact caller EGID; 0640 requires exact targetGID; 0600 keeps Darwin dirGID allowance.
@@ -728,4 +762,64 @@ func TestRotatingWriterRenameSwapConcurrentReaderAndCrossRestartRecovery(t *test
 			}
 		})
 	}
+
+	// 9. Complete valid 0640 HealthStageName recovery (crash after writeAll+Fsync before Renameat):
+	//    unlinks HealthStageName cleanly while preserving existing HealthFileName byte-for-byte!
+	t.Run("complete_valid_health_stage_recovery", func(t *testing.T) {
+		dirH := makeTrustedTestDir(t)
+		existingHealth := makeTestHealthJSON(t, "pflog-old", 1)
+		stagedHealth := makeTestHealthJSON(t, "pflog-new", 2)
+		writeTestFixtureFile(t, filepath.Join(dirH, HealthFileName), existingHealth, 0o640)
+		writeTestFixtureFile(t, filepath.Join(dirH, HealthStageName), stagedHealth, 0o640)
+		wH, err := OpenRotatingWriter(StorageConfig{OutDir: dirH, MaxBytes: MinMaxBytes})
+		if err != nil {
+			t.Fatalf("open with complete valid health stage failed: %v", err)
+		}
+		_ = wH.Close()
+		if _, err := os.Stat(filepath.Join(dirH, HealthStageName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("complete valid health stage was not cleaned up")
+		}
+		gotH, err := os.ReadFile(filepath.Join(dirH, HealthFileName))
+		if err != nil || !bytes.Equal(gotH, existingHealth) {
+			t.Fatalf("existing HealthFileName was mutated during health-stage cleanup: err=%v", err)
+		}
+	})
+
+	// 10. Generation exhaustion (MaxUint64) refused fail-closed on both startup recovery and rotation.
+	t.Run("generation_maxuint64_exhaustion_refused", func(t *testing.T) {
+		dirM := makeTrustedTestDir(t)
+		maxLine := makeTestDropLine(t, "pflog-max", math.MaxUint64, 1, "utun233")
+		writeTestFixtureFile(t, filepath.Join(dirM, BackupLogName), maxLine, 0o640)
+		if _, err := OpenRotatingWriter(StorageConfig{OutDir: dirM, MaxBytes: MinMaxBytes}); ErrorCodeOf(err) != CodeStorageError {
+			t.Fatalf("MaxUint64 backup with missing active got code=%q err=%v, want %q", ErrorCodeOf(err), err, CodeStorageError)
+		}
+		gotBak, err := os.ReadFile(filepath.Join(dirM, BackupLogName))
+		if err != nil || !bytes.Equal(gotBak, maxLine) {
+			t.Fatalf("MaxUint64 backup mutated on refusal: err=%v", err)
+		}
+
+		// Rotation at activeGen == MaxUint64 must also fail closed without wraparound.
+		dirM2 := makeTrustedTestDir(t)
+		wM, err := OpenRotatingWriter(StorageConfig{OutDir: dirM2, MaxBytes: MinMaxBytes})
+		if err != nil {
+			t.Fatalf("open dirM2: %v", err)
+		}
+		defer wM.Close()
+		wM.activeGen = math.MaxUint64
+		var seqM uint64
+		for {
+			ln := makeTestDropLine(t, "pflog-max", math.MaxUint64, seqM+1, "utun233")
+			if wM.WillRotate(len(ln)) {
+				break
+			}
+			seqM++
+			if pub, _, aErr := wM.Append(ln, math.MaxUint64); aErr != nil || !pub {
+				t.Fatalf("fill max gen: %v", aErr)
+			}
+		}
+		trig := makeTestDropLine(t, "pflog-max", 1, seqM+1, "utun233")
+		if pub, rot, aErr := wM.Append(trig, 1); pub || rot || ErrorCodeOf(aErr) != CodeStorageError {
+			t.Fatalf("MaxUint64 rotation got pub=%v rot=%v err=%v, want false false storage_error", pub, rot, aErr)
+		}
+	})
 }

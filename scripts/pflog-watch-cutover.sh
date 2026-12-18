@@ -1,13 +1,20 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Attended root cutover script for works.relux.mac-infra.pflog-watch.
 # Never run unattended and NEVER execute directly from /tmp or an unverified
 # user working tree. Elevate ONLY through the SIP-protected macOS pre-elevation
-# verifier below, which checks all ancestors, installs a root-owned 0700 stage
-# copy, verifies custody, 0 ACLs, and SHA-256 AS ROOT before installing and
-# exec'ing the protected script in the same root process:
+# verifier below, which binds the destination to the canonical protected path,
+# checks all ancestors, installs a root-owned 0700 stage copy, verifies custody,
+# 0 ACLs, and SHA-256 AS ROOT before installing and exec'ing the protected
+# script in the same root process:
 #
 #   sudo /bin/bash -euo pipefail -c '
+#     export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 #     SRC="$1"; DST="$2"; WANT_SHA="$3"; shift 3
+#     case "$DST" in
+#       /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-cutover.sh|\
+#       /Library/PrivilegedHelperTools/works.relux.mac-infra/pflog-watch/pflog-watch-rollback.sh) ;;
+#       *) exit 1 ;;
+#     esac
 #     for d in / /Library /Library/LaunchDaemons /private /private/var /private/var/log; do
 #       [[ -d "$d" && ! -L "$d" ]] || exit 1
 #       [[ "$(/usr/bin/stat -f "%u:%g" "$d")" == "0:0" ]] || exit 1
@@ -47,6 +54,7 @@
 #       --binary /ABS/PATH/mac-pflog-watch --expected-sha256 <BIN_SHA256> \
 #       --plist /ABS/PATH/works.relux.mac-infra.pflog-watch.plist --expected-plist-sha256 <PLIST_SHA256>
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 readonly LABEL="works.relux.mac-infra.pflog-watch"
 readonly HELPER_PARENT="/Library/PrivilegedHelperTools/works.relux.mac-infra"
@@ -65,10 +73,9 @@ EXPECTED_PLIST_SHA=""
 
 usage() {
   cat >&2 <<EOF
-Usage: sudo ${CANONICAL_SCRIPT} \\
-  --expected-script-sha256 HEX64 \\
-  --binary PATH --expected-sha256 HEX64 \\
-  --plist PATH --expected-plist-sha256 HEX64
+Elevate ONLY via the SIP-protected root pre-elevation verifier documented in the header of this script,
+forwarding required flags:
+  --expected-script-sha256 HEX64 --binary PATH --expected-sha256 HEX64 --plist PATH --expected-plist-sha256 HEX64
 EOF
   exit 2
 }
@@ -109,7 +116,7 @@ SELF_SHA="$(/usr/bin/shasum -a 256 "$SELF_PATH" | /usr/bin/awk '{print $1}')"
   exit 1
 }
 
-[[ "$(id -u)" -eq 0 ]] || { echo "must run as root under attended sudo" >&2; exit 1; }
+[[ "$(/usr/bin/id -u)" -eq 0 ]] || { echo "must run as root under attended sudo" >&2; exit 1; }
 [[ "$SELF_PATH" == "$CANONICAL_SCRIPT" ]] || {
   echo "refusing elevated execution outside canonical protected path ($CANONICAL_SCRIPT): got $SELF_PATH" >&2
   exit 1
@@ -215,13 +222,19 @@ verify_codesign "$BIN_TMP"
 verify_trusted_file "$PLIST_TMP" "644" "$EXPECTED_PLIST_SHA"
 /usr/bin/plutil -lint "$PLIST_TMP" >/dev/null
 
-# 3. Refuse symlinks and preserve the original pre-dir187 rollback pair untouched on repeat runs.
+# 3. Refuse symlinks, require live binary/plist completeness INDEPENDENTLY of backups,
+#    and preserve the original pre-dir187 rollback pair untouched on repeat runs.
 BAK_BIN="${HELPER_BIN}.pre-dir187.bak"
 BAK_PLIST="${PLIST_DEST}.pre-dir187.bak"
 [[ ! -L "$HELPER_BIN" ]] || { echo "refusing symlink at $HELPER_BIN" >&2; exit 1; }
 [[ ! -L "$PLIST_DEST" ]] || { echo "refusing symlink at $PLIST_DEST" >&2; exit 1; }
 [[ ! -L "$BAK_BIN" ]] || { echo "refusing symlink at $BAK_BIN" >&2; exit 1; }
 [[ ! -L "$BAK_PLIST" ]] || { echo "refusing symlink at $BAK_PLIST" >&2; exit 1; }
+
+if [[ ( -e "$HELPER_BIN" && ! -e "$PLIST_DEST" ) || ( ! -e "$HELPER_BIN" && -e "$PLIST_DEST" ) ]]; then
+  echo "incomplete pre-existing install (one of binary/plist present without the other); refusing cutover" >&2
+  exit 1
+fi
 
 if [[ -e "$BAK_BIN" || -e "$BAK_PLIST" ]]; then
   # Require a complete, trusted pre-existing backup pair and NEVER overwrite it on repeat cutover.
@@ -230,20 +243,15 @@ if [[ -e "$BAK_BIN" || -e "$BAK_PLIST" ]]; then
   verify_trusted_file "$BAK_PLIST" "644" ""
   /usr/bin/plutil -lint "$BAK_PLIST" >/dev/null
   echo "PRESERVING_EXISTING_PRE_DIR187_BACKUP"
-elif [[ -f "$HELPER_BIN" || -f "$PLIST_DEST" ]]; then
-  if [[ -f "$HELPER_BIN" && -f "$PLIST_DEST" ]]; then
-    /bin/cp -p "$HELPER_BIN" "$BAK_BIN"
-    /usr/sbin/chown root:wheel "$BAK_BIN"
-    /bin/chmod 0755 "$BAK_BIN"
-    /bin/cp -p "$PLIST_DEST" "$BAK_PLIST"
-    /usr/sbin/chown root:wheel "$BAK_PLIST"
-    /bin/chmod 0644 "$BAK_PLIST"
-    verify_trusted_file "$BAK_BIN" "755" ""
-    verify_trusted_file "$BAK_PLIST" "644" ""
-  else
-    echo "incomplete pre-existing install (one of binary/plist present without the other); refusing partial backup" >&2
-    exit 1
-  fi
+elif [[ -f "$HELPER_BIN" && -f "$PLIST_DEST" ]]; then
+  /bin/cp -p "$HELPER_BIN" "$BAK_BIN"
+  /usr/sbin/chown root:wheel "$BAK_BIN"
+  /bin/chmod 0755 "$BAK_BIN"
+  /bin/cp -p "$PLIST_DEST" "$BAK_PLIST"
+  /usr/sbin/chown root:wheel "$BAK_PLIST"
+  /bin/chmod 0644 "$BAK_PLIST"
+  verify_trusted_file "$BAK_BIN" "755" ""
+  verify_trusted_file "$BAK_PLIST" "644" ""
 fi
 
 # 4. Atomically install binary + plist and re-verify installed bytes BEFORE launchctl bootstrap.

@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -60,20 +63,29 @@ const (
 	healthRecordJSONPrefix = `{"schema":"` + SchemaPFHealthV1 + `",`
 )
 
-var dropAllowedKeys = map[string]bool{
-	"schema": true, "run_id": true, "gen": true, "seq": true,
-	"ts": true, "ts_source": true, "iface": true, "dir": true,
-	"action": true, "af": true, "proto": true, "src": true,
-	"dst": true, "sport": true, "dport": true, "rule_nr": true,
-	"subrule_nr": true, "ruleset": true, "reason": true, "suppressed": true,
+type jsonValKind uint8
+
+const (
+	valStr jsonValKind = iota + 1
+	valUint
+	valInt
+	valBool
+)
+
+var dropAllowedKeys = map[string]jsonValKind{
+	"schema": valStr, "run_id": valStr, "gen": valUint, "seq": valUint,
+	"ts": valStr, "ts_source": valStr, "iface": valStr, "dir": valStr,
+	"action": valStr, "af": valStr, "proto": valStr, "src": valStr,
+	"dst": valStr, "sport": valUint, "dport": valUint, "rule_nr": valInt,
+	"subrule_nr": valInt, "ruleset": valStr, "reason": valStr, "suppressed": valUint,
 }
 
-var healthAllowedKeys = map[string]bool{
-	"schema": true, "run_id": true, "state": true, "started_at": true,
-	"updated_at": true, "iface": true, "active_gen": true, "active_seq": true,
-	"emitted_total": true, "suppressed_iface": true, "suppressed_overflow": true,
-	"bpf_stats_ok": true, "kernel_bpf_recv": true, "kernel_bpf_drop": true,
-	"decode_errors": true, "rotations": true, "last_error": true,
+var healthAllowedKeys = map[string]jsonValKind{
+	"schema": valStr, "run_id": valStr, "state": valStr, "started_at": valStr,
+	"updated_at": valStr, "iface": valStr, "active_gen": valUint, "active_seq": valUint,
+	"emitted_total": valUint, "suppressed_iface": valUint, "suppressed_overflow": valUint,
+	"bpf_stats_ok": valBool, "kernel_bpf_recv": valUint, "kernel_bpf_drop": valUint,
+	"decode_errors": valUint, "rotations": valUint, "last_error": valStr,
 }
 
 func resolveGroupGID(groupName string) (int, error) {
@@ -353,7 +365,7 @@ func validateLeafContent(fd int, name string, mode uint16, size int64, schema le
 		if _, err := readFullAt(fd, raw, 0); err != nil {
 			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("read health stage %s", name), err)
 		}
-		if isValidTornJSONPrefix(raw, MaxHealthBytes, healthRecordJSONPrefix, healthAllowedKeys) {
+		if isValidTornJSONPrefix(raw, MaxHealthBytes, healthRecordJSONPrefix, healthAllowedKeys, nil) {
 			return dropScanResult{}, nil
 		}
 		return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("refusing alien or corrupt health stage %s; preserving untouched", name), nil)
@@ -437,7 +449,7 @@ func scanDropFile(fd int, name string, size int64, allowTornTail bool, allowSing
 
 	if len(carry) > 0 {
 		permitted := allowTornTail || (allowSingleTornPrefixOnly && !res.gens.has)
-		if !permitted || !isValidTornJSONPrefix(carry, MaxRecordBytes, dropRecordJSONPrefix, dropAllowedKeys) {
+		if !permitted || !isValidTornJSONPrefix(carry, MaxRecordBytes, dropRecordJSONPrefix, dropAllowedKeys, validateClosedDropTail) {
 			return dropScanResult{}, NewError(CodeStorageError, fmt.Sprintf("%s contains invalid or disallowed trailing fragment (%d B)", name, len(carry)), nil)
 		}
 		res.hasTornTail = true
@@ -446,6 +458,11 @@ func scanDropFile(fd int, name string, size int64, allowTornTail bool, allowSing
 		res.truncTo = size
 	}
 	return res, nil
+}
+
+func validateClosedDropTail(raw []byte) bool {
+	var rec DropRecord
+	return decodeStrictJSON(raw, &rec) == nil && rec.Schema == SchemaPFDropsV1 && rec.Gen > 0
 }
 
 func validateCompleteHealthFD(fd int, name string, size int64) error {
@@ -467,16 +484,68 @@ func decodeStrictJSON(raw []byte, dst any) error {
 		return err
 	}
 	var extra any
-	if err := dec.Decode(&extra); err == nil {
-		return errors.New("trailing JSON content")
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("trailing or malformed JSON content")
 	}
 	return nil
 }
 
+// isValidIncompleteUTF8Prefix returns true iff tail (1..3 bytes at the very end
+// of a truncated JSON string) is a valid RFC 3629 incomplete UTF-8 lead prefix.
+func isValidIncompleteUTF8Prefix(tail []byte) bool {
+	rem := len(tail)
+	if rem < 1 || rem > 3 {
+		return false
+	}
+	b0 := tail[0]
+	switch {
+	case b0 >= 0xC2 && b0 <= 0xDF:
+		return rem == 1
+	case b0 >= 0xE0 && b0 <= 0xEF:
+		if rem == 1 {
+			return true
+		}
+		if rem != 2 {
+			return false
+		}
+		b1 := tail[1]
+		if b0 == 0xE0 {
+			return b1 >= 0xA0 && b1 <= 0xBF
+		}
+		if b0 == 0xED {
+			return b1 >= 0x80 && b1 <= 0x9F // forbid UTF-16 surrogates
+		}
+		return b1 >= 0x80 && b1 <= 0xBF
+	case b0 >= 0xF0 && b0 <= 0xF4:
+		if rem == 1 {
+			return true
+		}
+		b1 := tail[1]
+		var ok1 bool
+		switch b0 {
+		case 0xF0:
+			ok1 = b1 >= 0x90 && b1 <= 0xBF
+		case 0xF4:
+			ok1 = b1 >= 0x80 && b1 <= 0x8F
+		default:
+			ok1 = b1 >= 0x80 && b1 <= 0xBF
+		}
+		if !ok1 {
+			return false
+		}
+		if rem == 2 {
+			return true
+		}
+		return tail[2] >= 0x80 && tail[2] <= 0xBF
+	default:
+		return false
+	}
+}
+
 // isValidTornJSONPrefix deterministically validates that raw is a genuine
 // truncated byte prefix of a flat JSON object produced by encoding/json for
-// DropRecord or HealthSnapshot, rejecting arbitrary garbage after the schema prefix.
-func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowedKeys map[string]bool) bool {
+// DropRecord or HealthSnapshot, enforcing valid UTF-8 and typed closed-object checks.
+func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowedKeys map[string]jsonValKind, validateClosed func([]byte) bool) bool {
 	if len(raw) == 0 || int64(len(raw)) > maxBytes {
 		return false
 	}
@@ -510,10 +579,11 @@ func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowe
 	)
 	state := stKeyStart
 	var (
-		keyBuf []byte
-		lit    string
-		litPos int
-		uRem   int
+		keyBuf   []byte
+		wantKind jsonValKind
+		lit      string
+		litPos   int
+		uRem     int
 	)
 	for i := len(wantPrefix); i < len(raw); i++ {
 		b := raw[i]
@@ -526,9 +596,11 @@ func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowe
 			state = stKey
 		case stKey:
 			if b == '"' {
-				if !allowedKeys[string(keyBuf)] {
+				k, ok := allowedKeys[string(keyBuf)]
+				if !ok {
 					return false
 				}
+				wantKind = k
 				state = stColon
 			} else if (b >= 'a' && b <= 'z') || b == '_' {
 				keyBuf = append(keyBuf, b)
@@ -541,21 +613,38 @@ func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowe
 			}
 			state = stValStart
 		case stValStart:
-			switch {
-			case b == '"':
+			switch wantKind {
+			case valStr:
+				if b != '"' {
+					return false
+				}
 				state = stStr
-			case b == 't':
-				lit, litPos, state = "true", 1, stLit
-			case b == 'f':
-				lit, litPos, state = "false", 1, stLit
-			case b == 'n':
-				lit, litPos, state = "null", 1, stLit
-			case b == '-':
-				state = stNumMinus
-			case b == '0':
-				state = stNumZero
-			case b >= '1' && b <= '9':
-				state = stNumDigits
+			case valBool:
+				if b == 't' {
+					lit, litPos, state = "true", 1, stLit
+				} else if b == 'f' {
+					lit, litPos, state = "false", 1, stLit
+				} else {
+					return false
+				}
+			case valUint:
+				if b == '0' {
+					state = stNumZero
+				} else if b >= '1' && b <= '9' {
+					state = stNumDigits
+				} else {
+					return false
+				}
+			case valInt:
+				if b == '-' {
+					state = stNumMinus
+				} else if b == '0' {
+					state = stNumZero
+				} else if b >= '1' && b <= '9' {
+					state = stNumDigits
+				} else {
+					return false
+				}
 			default:
 				return false
 			}
@@ -564,6 +653,15 @@ func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowe
 				state = stStrEsc
 			} else if b == '"' {
 				state = stAfterVal
+			} else if b >= 0x80 {
+				r, sz := utf8.DecodeRune(raw[i:])
+				if r == utf8.RuneError && sz == 1 {
+					if isValidIncompleteUTF8Prefix(raw[i:]) {
+						return true
+					}
+					return false
+				}
+				i += sz - 1
 			}
 		case stStrEsc:
 			switch b {
@@ -629,6 +727,9 @@ func isValidTornJSONPrefix(raw []byte, maxBytes int64, wantPrefix string, allowe
 		case stDone:
 			return false
 		}
+	}
+	if state == stDone {
+		return validateClosed != nil && validateClosed(raw)
 	}
 	if state == stKey && len(keyBuf) > 0 {
 		prefix := string(keyBuf)
@@ -758,10 +859,13 @@ func planRecoveryUnderLock(dirFD int, euid uint32, dirGID uint32, targetGID int,
 		}
 	}
 
-	// 3. Compute resulting activeGen deterministically.
+	// 3. Compute resulting activeGen deterministically, failing closed on uint64 exhaustion.
 	if activeRange.has {
 		plan.activeGen = activeRange.last
 	} else if effectiveBackupLast > 0 {
+		if effectiveBackupLast == math.MaxUint64 {
+			return recoveryPlan{}, leafSnapshot{}, NewError(CodeStorageError, "backup generation exhausted (MaxUint64); preserving all files untouched", nil)
+		}
 		plan.activeGen = effectiveBackupLast + 1
 	} else {
 		plan.activeGen = 1
@@ -1029,6 +1133,9 @@ func (w *RotatingWriter) Append(line []byte, expectedGen uint64) (published bool
 	}
 
 	// Atomic RENAME_SWAP rotation with strict mandatory F_FULLFSYNC barriers.
+	if w.activeGen == math.MaxUint64 {
+		return false, false, NewError(CodeStorageError, "active generation exhausted (MaxUint64); refusing rotation", nil)
+	}
 	if expectedGen != w.activeGen+1 {
 		return false, false, NewError(CodeStorageError, fmt.Sprintf("rotating append gen=%d, want %d", expectedGen, w.activeGen+1), nil)
 	}
