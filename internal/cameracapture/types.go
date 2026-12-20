@@ -29,6 +29,7 @@ const (
 	DefaultInterval          = 20 * time.Second
 	DefaultDuration          = 30 * time.Minute
 	MaxDuration              = 24 * time.Hour
+	ManualMaxDuration        = 7 * 24 * time.Hour
 	MinInterval              = 1 * time.Second
 	DefaultMinDiff           = 0.0
 	DefaultMaxSkipInterval   = 120 * time.Second
@@ -652,8 +653,14 @@ func ValidateSeriesConfig(c *SeriesConfig) error {
 	if err := ValidateCaptureConfig(&c.Capture); err != nil {
 		return err
 	}
-	if c.Duration <= 0 || c.Duration > MaxDuration {
-		return NewError(CodeInvalidArgs, "--duration must be in (0, 24h]", nil)
+	maxDur := MaxDuration
+	maxDurLabel := "24h"
+	if c.Manual {
+		maxDur = ManualMaxDuration
+		maxDurLabel = "168h"
+	}
+	if c.Duration <= 0 || c.Duration > maxDur {
+		return NewError(CodeInvalidArgs, fmt.Sprintf("--duration must be in (0, %s]", maxDurLabel), nil)
 	}
 	if !c.Diff.MinDiffSet {
 		return NewError(CodeInvalidArgs, "--min-diff is required on series start (pass 0 to disable diff filtering)", nil)

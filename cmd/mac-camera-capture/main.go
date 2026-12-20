@@ -276,7 +276,7 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 	bindCommonCaptureFlags(fs, &cfg.Capture)
 	fs.BoolVar(&cfg.Manual, "manual", false, "start manual-shot series with zero periodic capture timer (trigger shots via series snap)")
 	fs.DurationVar(&cfg.Interval, "interval", cameracapture.DefaultInterval, "capture interval (>= 1s; forbidden with --manual)")
-	fs.DurationVar(&cfg.Duration, "duration", cameracapture.DefaultDuration, "bounded series duration (0 < duration <= 24h)")
+	fs.DurationVar(&cfg.Duration, "duration", cameracapture.DefaultDuration, "bounded series duration (0 < duration <= 24h; up to 168h with --manual)")
 	fs.Float64Var(&cfg.Diff.MinDiff, "min-diff", cameracapture.DefaultMinDiff, "required static diff threshold in [0.0, 1.0] (0 disables diff filtering)")
 	fs.DurationVar(&cfg.Diff.MaxSkipInterval, "max-skip-interval", cameracapture.DefaultMaxSkipInterval, "maximum interval without emitting when --min-diff > 0 (forbidden with --manual)")
 	fs.BoolVar(&cfg.Diff.DiffOverlay, "diff-overlay", false, "render sibling -diff.jpg highlighting changed 8x8 tiles (requires --min-diff > 0)")

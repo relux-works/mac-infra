@@ -320,6 +320,8 @@ exit 0
 		{"series", "start", "--manual", "--max-skip-interval", "30s", "--min-diff", "0.05", "--ffmpeg", fake, "--out-dir", outDir, "--json"},
 		{"series", "start", "--manual", "--min-diff", "0", "--diff-overlay", "--ffmpeg", fake, "--out-dir", outDir, "--json"},
 		{"series", "start", "--manual", "--ffmpeg", fake, "--out-dir", outDir, "--json"},
+		{"series", "start", "--manual", "--duration", "169h", "--min-diff", "0", "--ffmpeg", fake, "--out-dir", outDir, "--json"},
+		{"series", "start", "--duration", "25h", "--min-diff", "0", "--ffmpeg", fake, "--out-dir", outDir, "--json"},
 		{"series", "start", "--manual", "extra-pos", "--json"},
 		{"series", "snap", "--out-dir", outDir, "--timeout", "0s", "--json"},
 		{"series", "snap", "--out-dir", outDir, "extra-pos", "--json"},

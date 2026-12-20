@@ -449,7 +449,7 @@ func TestRefuseManualWithIntervalOrMaxSkip(t *testing.T) {
 		return makeManualTestSeriesConfig(t, dir, "val", fake, 0.05, false)
 	}
 
-	// Valid manual configs (short duration with min-diff > 0, and min-diff == 0).
+	// Valid manual configs (short duration with min-diff > 0, min-diff == 0, 25h, and exact 168h ManualMaxDuration).
 	cOK := base()
 	cOK.Duration = 5 * time.Second
 	if err := ValidateSeriesConfig(&cOK); err != nil {
@@ -459,6 +459,24 @@ func TestRefuseManualWithIntervalOrMaxSkip(t *testing.T) {
 	cZero.Diff.MinDiff = 0
 	if err := ValidateSeriesConfig(&cZero); err != nil {
 		t.Fatalf("valid manual --min-diff 0 rejected: %v", err)
+	}
+	c25h := base()
+	c25h.Duration = 25 * time.Hour
+	if err := ValidateSeriesConfig(&c25h); err != nil {
+		t.Fatalf("valid manual 25h duration rejected: %v", err)
+	}
+	c168h := base()
+	c168h.Duration = ManualMaxDuration
+	if err := ValidateSeriesConfig(&c168h); err != nil {
+		t.Fatalf("valid manual 168h (7d) duration rejected: %v", err)
+	}
+	// Periodic mode stays strictly capped at 24h (exact 24h PASS, 25h refused below).
+	cPer24 := base()
+	cPer24.Manual = false
+	cPer24.Interval = time.Second
+	cPer24.Duration = MaxDuration
+	if err := ValidateSeriesConfig(&cPer24); err != nil {
+		t.Fatalf("valid periodic 24h duration rejected: %v", err)
 	}
 
 	cases := []struct {
@@ -473,7 +491,9 @@ func TestRefuseManualWithIntervalOrMaxSkip(t *testing.T) {
 		{"manual+missingMinDiff", func(c *SeriesConfig) { c.Diff.MinDiffSet = false }, CodeInvalidArgs},
 		{"manual+overlayWithZeroMinDiff", func(c *SeriesConfig) { c.Diff.MinDiff = 0; c.Diff.DiffOverlay = true }, CodeInvalidArgs},
 		{"manual+zeroDuration", func(c *SeriesConfig) { c.Duration = 0 }, CodeInvalidArgs},
-		{"manual+overMaxDuration", func(c *SeriesConfig) { c.Duration = 25 * time.Hour }, CodeInvalidArgs},
+		{"manual+overMaxDuration168h1ns", func(c *SeriesConfig) { c.Duration = ManualMaxDuration + time.Nanosecond }, CodeInvalidArgs},
+		{"manual+overMaxDuration169h", func(c *SeriesConfig) { c.Duration = 169 * time.Hour }, CodeInvalidArgs},
+		{"periodic+overMaxDuration25h", func(c *SeriesConfig) { c.Manual = false; c.Interval = time.Second; c.Duration = 25 * time.Hour }, CodeInvalidArgs},
 		{"manual+relativeHook", func(c *SeriesConfig) { c.Hook.Path = "rel/hook.sh"; c.Hook.Timeout = time.Second }, CodeHookInvalid},
 		{"manual+hookArgWithoutHook", func(c *SeriesConfig) { c.Hook.Args = []string{"--x"} }, CodeInvalidArgs},
 		{"manual+controlPathTooLong", func(c *SeriesConfig) { c.Capture.OutDir = filepath.Join(dir, strings.Repeat("a", 95)) }, CodeControlSocketPathTooLong},
@@ -487,6 +507,22 @@ func TestRefuseManualWithIntervalOrMaxSkip(t *testing.T) {
 				t.Fatalf("%s: got %v (code=%q exit=%d), want %q/2", tc.name, err, ErrorCodeOf(err), ExitCodeOf(err), tc.wantCode)
 			}
 		})
+	}
+
+	// Live detached supervisor round-trip with --manual --duration 168h proves exact DurationMS serialization and stop.
+	j1 := encodeJPEG(t, makeSolidImage(160, 90, color.RGBA{R: 75, G: 95, B: 115, A: 255}), 85)
+	okFF, _ := writeFakeCaptureFFmpeg(t, dir, j1, j1, "Bench Cam 4K", "")
+	m168Cfg := makeManualTestSeriesConfig(t, dir, "manual-168h-live", okFF, 0.05, false)
+	m168Cfg.Duration = ManualMaxDuration
+	m168Rep, err := StartSeries(context.Background(), m168Cfg, "")
+	if err != nil {
+		t.Fatalf("StartSeries(--manual --duration 168h): %v", err)
+	}
+	defer func() {
+		_, _ = StopSeries(context.Background(), StopConfig{OutDir: m168Cfg.Capture.OutDir, SeriesID: m168Rep.SeriesID, Timeout: 5 * time.Second})
+	}()
+	if m168Rep.Series == nil || m168Rep.Series.Mode != ModeManual || m168Rep.Series.DurationMS != ManualMaxDuration.Milliseconds() {
+		t.Fatalf("unexpected 168h manual series manifest: %+v", m168Rep.Series)
 	}
 
 	// Verify exact exit code classification of new codes (P2-1).
