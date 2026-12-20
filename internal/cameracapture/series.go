@@ -20,10 +20,35 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// encodeDiffOverlayFunc allows white-box tests to inject deterministic overlay
-// encode failures directly through the production supervisor tick loop.
-var encodeDiffOverlayFunc = func(preview image.Image, mask DiffTileMask, quality int) ([]byte, error) {
-	return EncodeDiffOverlayJPEG(preview, mask, quality)
+// Test-only white-box hooks (always nil / default in production binaries).
+var (
+	encodeDiffOverlayFunc = func(preview image.Image, mask DiffTileMask, quality int) ([]byte, error) {
+		return EncodeDiffOverlayJPEG(preview, mask, quality)
+	}
+	beforeCommitManifestForTest       func(state SeriesState, lastSeq int64) error
+	afterCommitRunningManifestForTest func(seq int64)
+)
+
+func clampControlSnapTimeout(timeoutMS int64) (time.Duration, error) {
+	if timeoutMS < 0 {
+		return 0, NewError(CodeInvalidArgs, "control snap timeout_ms must be >= 0", nil)
+	}
+	if timeoutMS == 0 {
+		return 0, nil
+	}
+	maxMS := MaxCaptureTimeout.Milliseconds()
+	if timeoutMS > maxMS {
+		return MaxCaptureTimeout, nil
+	}
+	return time.Duration(timeoutMS) * time.Millisecond, nil
+}
+
+func postCommitErrorCode(err error) Code {
+	c := ErrorCodeOf(err)
+	if !c.IsPostCommitError() {
+		return CodeStorageError
+	}
+	return c
 }
 
 // Snap captures one verified single-shot frame pair, serialized against any
@@ -266,6 +291,10 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 		return ReadinessReply{}, NewError(CodeSupervisorStartFailed, "malformed supervisor readiness reply", errors.Join(err, tErr))
 	}
 	// Validate complete correlated success envelope (including both nested manifests) before detaching.
+	wantMode := ModePeriodic
+	if cfg.Manual {
+		wantMode = ModeManual
+	}
 	validSuccess := cfgErr == nil &&
 		reply.OK &&
 		seriesIDPattern.MatchString(reply.SeriesID) &&
@@ -279,6 +308,7 @@ func StartSeries(ctx context.Context, cfg SeriesConfig, exePath string) (Readine
 		reply.Series != nil &&
 		validateSeriesManifest(reply.Series) == nil &&
 		reply.Series.SeriesID == reply.SeriesID &&
+		reply.Series.Mode == wantMode &&
 		reply.Series.State == StateRunning &&
 		reply.Series.PID == cmd.Process.Pid &&
 		reply.Series.LastSeq == 1
@@ -528,16 +558,23 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 		return failReady(err)
 	}
 
+	mode := ModePeriodic
+	if cfg.Manual {
+		mode = ModeManual
+	}
 	sup := &supervisor{
-		cfg:       cfg,
-		store:     store,
-		seriesID:  seriesID,
-		startMono: startMono,
-		deadline:  deadlineMono,
-		warnOut:   warnOut,
+		cfg:          cfg,
+		store:        store,
+		seriesID:     seriesID,
+		startMono:    startMono,
+		deadline:     deadlineMono,
+		warnOut:      warnOut,
+		manualSnapCh: make(chan manualSnapReq),
+		loopDone:     make(chan struct{}),
 		manifest: SeriesManifest{
 			Schema:            SchemaSeries,
 			SeriesID:          seriesID,
+			Mode:              mode,
 			State:             StateStarting,
 			PID:               os.Getpid(),
 			StartedAt:         startUTC.Format(time.RFC3339Nano),
@@ -564,13 +601,15 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 
 	if err := sup.commitManifest(); err != nil {
 		sup.lifeCancel()
+		sup.closeLoopDone()
 		sup.hookWorker.Close()
 		return failReady(err)
 	}
 
-	ctrl, err := ListenControl(store.OutFD(), store.OutDir, sup.handleControl)
+	ctrl, err := ListenControlWithStopping(store.OutFD(), store.OutDir, sup.handleControl, sup.isStopping)
 	if err != nil {
 		sup.lifeCancel()
+		sup.closeLoopDone()
 		sup.hookWorker.Close()
 		sup.setTerminalError(err)
 		if mErr := sup.commitManifest(); mErr != nil {
@@ -603,6 +642,9 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 	finalize := func() int {
 		sup.hookWorker.StopAccepting()
 		sup.lifeCancel()
+		// Always close loopDone outside locks and strictly BEFORE ctrl.Close() so any
+		// pending manual snap handoff exits cleanly on every failure/stop/expiry path.
+		sup.closeLoopDone()
 		sup.hookWorker.Close()
 		var ctrlErr error
 		if sup.ctrl != nil {
@@ -669,7 +711,7 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 		return failAfterFinalize(err)
 	}
 
-	tracker := NewDiffTracker(cfg.Diff)
+	tracker := NewDiffTrackerForMode(cfg.Diff, cfg.Manual)
 
 	// Serialize readiness admission, publication, running transition, readiness reply,
 	// and initial hook enqueue under pubMu so stop cannot tear any of these steps.
@@ -756,7 +798,11 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 				} else if time.Now().Before(deadlineMono) {
 					if err := sup.enqueueHookLocked(frameEventFromLatest(pub1.Latest)); err != nil {
 						sup.requestStopLocked(StateError, ErrorCodeOf(err), err.Error())
+					} else if cfg.Manual {
+						sup.setManualReady()
 					}
+				} else {
+					sup.requestStopLocked(StateCompleted, "", "")
 				}
 			}
 		}
@@ -769,6 +815,13 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 	if readyDeliveryErr != nil {
 		_ = finalize()
 		return 1
+	}
+
+	// Manual-shot mode branches strictly BEFORE the periodic tick scheduler (cfg.Interval == 0)
+	// and idles with zero periodic capture timer until series snap, series stop, signal, or deadline.
+	if cfg.Manual {
+		sup.runManualLoop(dev, tracker)
+		return finalize()
 	}
 
 	// Monotonic absolute tick scheduler: start + k*interval (k = 1, 2, ...).
@@ -956,6 +1009,11 @@ func RunSupervisorWithStderr(readinessFD, configFD int, warnOut io.Writer) int {
 	return finalize()
 }
 
+type manualSnapReq struct {
+	timeout time.Duration
+	replyCh chan ControlResponse
+}
+
 type supervisor struct {
 	cfg       SeriesConfig
 	store     *DirStore
@@ -969,19 +1027,491 @@ type supervisor struct {
 	ctrl       *ControlServer
 	hookWorker *HookWorker
 
-	// pubMu serializes stop transitions against readiness/tick publication,
-	// manifest commitment, readiness reply, and hook enqueue.
+	// Unbuffered handoff channel for manual series snap RPCs + one-shot completion gate.
+	manualSnapCh      chan manualSnapReq
+	loopDone          chan struct{}
+	closeLoopDoneOnce sync.Once
+
+	// Exact lock acquisition order: pubMu -> manifestMu -> mu.
+	// Never perform I/O or channel waits under mu; never wait on channels/workers under any lock.
 	pubMu sync.Mutex
 
 	mu           sync.Mutex
 	manifest     SeriesManifest
 	stopping     bool
+	manualReady  bool
+	snapInFlight bool
 	fatalErr     error
 	terminalWant SeriesState
 	terminalCode Code
 	terminalMsg  string
 
 	manifestMu sync.Mutex
+}
+
+func (s *supervisor) closeLoopDone() {
+	s.closeLoopDoneOnce.Do(func() {
+		if s.loopDone != nil {
+			close(s.loopDone)
+		}
+	})
+}
+
+func (s *supervisor) setManualReady() {
+	s.mu.Lock()
+	s.manualReady = true
+	s.mu.Unlock()
+}
+
+func (s *supervisor) clearSnapInFlight() {
+	s.mu.Lock()
+	s.snapInFlight = false
+	s.mu.Unlock()
+}
+
+func (s *supervisor) runManualLoop(dev CameraDevice, tracker *DiffTracker) {
+	defer s.closeLoopDone()
+	nextSeq := int64(2)
+	for {
+		if s.isStopping() {
+			return
+		}
+		if !deadlineNow().Before(s.deadline) {
+			s.requestStop(StateCompleted, "", "")
+			return
+		}
+		select {
+		case <-s.lifeCtx.Done():
+			s.pubMu.Lock()
+			if !s.isStopping() && !deadlineNow().Before(s.deadline) {
+				_ = s.requestStopLocked(StateCompleted, "", "")
+			}
+			s.pubMu.Unlock()
+			return
+		case mReq := <-s.manualSnapCh:
+			if s.executeManualSnap(dev, tracker, &nextSeq, mReq) {
+				return
+			}
+		}
+	}
+}
+
+func (s *supervisor) executeManualSnap(dev CameraDevice, tracker *DiffTracker, nextSeq *int64, mReq manualSnapReq) (shouldExit bool) {
+	replied := false
+	replyAndClear := func(resp ControlResponse) {
+		if replied {
+			return
+		}
+		replied = true
+		s.clearSnapInFlight()
+		mReq.replyCh <- resp
+	}
+	defer func() {
+		if !replied {
+			snap := s.snapshotManifest()
+			replyAndClear(ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     CodeStorageError,
+				Error:    "manual snap terminated without explicit reply",
+			})
+		}
+	}()
+
+	if s.isStopping() {
+		snap := s.snapshotManifest()
+		replyAndClear(ControlResponse{
+			OK:       false,
+			SeriesID: s.seriesID,
+			State:    snap.State,
+			PID:      snap.PID,
+			LastSeq:  snap.LastSeq,
+			Code:     CodeSeriesNotRunning,
+			Error:    "series stopped before manual snap capture",
+		})
+		return true
+	}
+	rem := s.deadline.Sub(deadlineNow())
+	if rem <= 0 {
+		s.requestStop(StateCompleted, "", "")
+		snap := s.snapshotManifest()
+		replyAndClear(ControlResponse{
+			OK:       false,
+			SeriesID: s.seriesID,
+			State:    snap.State,
+			PID:      snap.PID,
+			LastSeq:  snap.LastSeq,
+			Code:     CodeSeriesNotRunning,
+			Error:    "series duration expired before manual snap capture",
+		})
+		return true
+	}
+
+	tCap := min(s.cfg.Capture.CaptureTimeout, rem)
+	if mReq.timeout > 0 && mReq.timeout < tCap {
+		tCap = mReq.timeout
+	}
+	stepCtx, stepCancel := context.WithTimeout(s.lifeCtx, tCap)
+	curInv, lErr := ListDevices(stepCtx, s.cfg.Capture.FFmpegPath, min(DefaultListTimeout, tCap))
+	var curDev CameraDevice
+	if lErr == nil {
+		curDev, lErr = SelectCameraExact(curInv, dev.Name)
+	}
+	var frame CapturedFrame
+	if lErr == nil {
+		frame, lErr = CaptureSingleShot(stepCtx, s.cfg.Capture, curInv, curDev, false)
+	}
+	stepCancel()
+
+	if lErr != nil {
+		s.pubMu.Lock()
+		if s.isStopping() {
+			snap := s.snapshotManifest()
+			s.pubMu.Unlock()
+			replyAndClear(ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     CodeSeriesNotRunning,
+				Error:    "series stopped during manual snap capture",
+			})
+			return true
+		}
+		if !deadlineNow().Before(s.deadline) {
+			stopErr := s.requestStopLocked(StateCompleted, "", "")
+			snap := s.snapshotManifest()
+			s.pubMu.Unlock()
+			if stopErr != nil {
+				replyAndClear(ControlResponse{
+					OK:       false,
+					SeriesID: s.seriesID,
+					State:    snap.State,
+					PID:      snap.PID,
+					LastSeq:  snap.LastSeq,
+					Code:     CodeStorageError,
+					Error:    stopErr.Error(),
+				})
+			} else {
+				replyAndClear(ControlResponse{
+					OK:       false,
+					SeriesID: s.seriesID,
+					State:    snap.State,
+					PID:      snap.PID,
+					LastSeq:  snap.LastSeq,
+					Code:     CodeSeriesNotRunning,
+					Error:    "series duration expired during manual snap capture",
+				})
+			}
+			return true
+		}
+		s.recordCaptureError(lErr)
+		if mErr := s.commitManifest(); mErr != nil {
+			_ = s.requestStopLocked(StateError, ErrorCodeOf(mErr), mErr.Error())
+			snap := s.snapshotManifest()
+			s.pubMu.Unlock()
+			replyAndClear(ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     ErrorCodeOf(mErr),
+				Error:    mErr.Error(),
+			})
+			return true
+		}
+		c := ErrorCodeOf(lErr)
+		fatal := c == CodeCameraPermissionDenied || c == CodeScreenCaptureForbidden || c == CodeAudioDeviceForbidden || c == CodeDeviceIdentityMismatch
+		if fatal {
+			_ = s.requestStopLocked(StateError, c, lErr.Error())
+		}
+		snap := s.snapshotManifest()
+		s.pubMu.Unlock()
+		replyAndClear(ControlResponse{
+			OK:       false,
+			SeriesID: s.seriesID,
+			State:    snap.State,
+			PID:      snap.PID,
+			LastSeq:  snap.LastSeq,
+			Series:   &snap,
+			Code:     c,
+			Error:    lErr.Error(),
+		})
+		return fatal
+	}
+
+	if s.isStopping() {
+		snap := s.snapshotManifest()
+		replyAndClear(ControlResponse{
+			OK:       false,
+			SeriesID: s.seriesID,
+			State:    snap.State,
+			PID:      snap.PID,
+			LastSeq:  snap.LastSeq,
+			Code:     CodeSeriesNotRunning,
+			Error:    "series stopped before manual snap diff",
+		})
+		return true
+	}
+	if !deadlineNow().Before(s.deadline) {
+		s.requestStop(StateCompleted, "", "")
+		snap := s.snapshotManifest()
+		replyAndClear(ControlResponse{
+			OK:       false,
+			SeriesID: s.seriesID,
+			State:    snap.State,
+			PID:      snap.PID,
+			LastSeq:  snap.LastSeq,
+			Code:     CodeSeriesNotRunning,
+			Error:    "series duration expired before manual snap diff",
+		})
+		return true
+	}
+
+	// Evaluate diff and optional pure-Go diff overlay BEFORE acquiring pubMu so
+	// control.sock stop never blocks behind CPU encoding.
+	capNow := time.Now()
+	dec := tracker.Evaluate(frame.PreviewImage, capNow)
+	var diffJPEG []byte
+	if dec.Emit && dec.Warning == "" && s.cfg.Diff.DiffOverlay && dec.HasChangedTiles() {
+		var ovErr error
+		diffJPEG, ovErr = encodeDiffOverlayFunc(frame.PreviewImage, dec.TileMask, s.cfg.Capture.JPEGQuality)
+		if ovErr != nil {
+			dec.Warning = DiffWarningOverlayRenderFailed
+			dec.WarningDetail = ovErr.Error()
+			diffJPEG = nil
+		}
+	}
+
+	s.pubMu.Lock()
+	if s.isStopping() {
+		snap := s.snapshotManifest()
+		s.pubMu.Unlock()
+		replyAndClear(ControlResponse{
+			OK:       false,
+			SeriesID: s.seriesID,
+			State:    snap.State,
+			PID:      snap.PID,
+			LastSeq:  snap.LastSeq,
+			Code:     CodeSeriesNotRunning,
+			Error:    "series stopped before manual snap publication",
+		})
+		return true
+	}
+	if !deadlineNow().Before(s.deadline) {
+		stopErr := s.requestStopLocked(StateCompleted, "", "")
+		snap := s.snapshotManifest()
+		s.pubMu.Unlock()
+		if stopErr != nil {
+			replyAndClear(ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     CodeStorageError,
+				Error:    stopErr.Error(),
+			})
+		} else {
+			replyAndClear(ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     CodeSeriesNotRunning,
+				Error:    "series duration expired before manual snap publication",
+			})
+		}
+		return true
+	}
+
+	seq := *nextSeq
+	if dec.Warning != "" {
+		s.logDiffWarning(seq, dec.Warning, dec.WarningDetail)
+	}
+	pub, pubErr := s.store.PlanAndPublishFramePair(
+		s.cfg.Capture.Retention,
+		s.seriesID,
+		seq,
+		capNow,
+		s.deadline,
+		frame.FullJPEG,
+		frame.PreviewJPEG,
+		diffJPEG,
+		LatestManifest{
+			Device:        curDev.Name,
+			DeviceIndex:   curDev.Index,
+			Width:         frame.Width,
+			Height:        frame.Height,
+			PreviewWidth:  frame.PreviewWidth,
+			PreviewHeight: frame.PreviewHeight,
+			PixelFormat:   frame.PixelFormat,
+			Changed:       dec.Changed,
+			DiffScore:     dec.DiffScore,
+			GlobalMAD:     dec.GlobalMAD,
+			MaxTileDelta:  dec.MaxTileDelta,
+			DiffBBox:      dec.DiffBBox,
+			DiffWarning:   dec.Warning,
+			ForcedConfirm: false,
+			ForcedMaxSkip: false,
+		},
+	)
+	if pubErr != nil {
+		if pub.Committed {
+			tracker.CommitEmitted(frame.PreviewImage, dec, capNow)
+			s.recordEmitted(seq, pub)
+			*nextSeq = seq + 1
+		}
+		if ErrorCodeOf(pubErr) == CodeCaptureTimeout && !deadlineNow().Before(s.deadline) {
+			stopErr := s.requestStopLocked(StateCompleted, "", "")
+			snap := s.snapshotManifest()
+			s.pubMu.Unlock()
+			if pub.Committed {
+				errMsg := pubErr.Error()
+				if stopErr != nil {
+					errMsg = fmt.Sprintf("%s; stopping manifest failed: %v", errMsg, stopErr)
+				}
+				replyAndClear(ControlResponse{
+					OK:           false,
+					SeriesID:     s.seriesID,
+					State:        snap.State,
+					PID:          snap.PID,
+					LastSeq:      snap.LastSeq,
+					Code:         postCommitErrorCode(pubErr),
+					Error:        errMsg,
+					Committed:    true,
+					CommittedSeq: seq,
+				})
+			} else if stopErr != nil {
+				replyAndClear(ControlResponse{
+					OK:       false,
+					SeriesID: s.seriesID,
+					State:    snap.State,
+					PID:      snap.PID,
+					LastSeq:  snap.LastSeq,
+					Code:     CodeStorageError,
+					Error:    stopErr.Error(),
+				})
+			} else {
+				replyAndClear(ControlResponse{
+					OK:       false,
+					SeriesID: s.seriesID,
+					State:    snap.State,
+					PID:      snap.PID,
+					LastSeq:  snap.LastSeq,
+					Code:     CodeSeriesNotRunning,
+					Error:    "series duration expired before manual snap publication",
+				})
+			}
+			return true
+		}
+		errCode := ErrorCodeOf(pubErr)
+		if pub.Committed {
+			errCode = postCommitErrorCode(pubErr)
+		}
+		_ = s.requestStopLocked(StateError, errCode, pubErr.Error())
+		snap := s.snapshotManifest()
+		s.pubMu.Unlock()
+		resp := ControlResponse{
+			OK:       false,
+			SeriesID: s.seriesID,
+			State:    snap.State,
+			PID:      snap.PID,
+			LastSeq:  snap.LastSeq,
+			Code:     errCode,
+			Error:    pubErr.Error(),
+		}
+		if pub.Committed {
+			resp.Committed = true
+			resp.CommittedSeq = seq
+		}
+		replyAndClear(resp)
+		return true
+	}
+
+	tracker.CommitEmitted(frame.PreviewImage, dec, capNow)
+	s.recordEmitted(seq, pub)
+	*nextSeq = seq + 1
+	if mErr := s.commitManifest(); mErr != nil {
+		errCode := postCommitErrorCode(mErr)
+		_ = s.requestStopLocked(StateError, errCode, mErr.Error())
+		snap := s.snapshotManifest()
+		s.pubMu.Unlock()
+		replyAndClear(ControlResponse{
+			OK:           false,
+			SeriesID:     s.seriesID,
+			State:        snap.State,
+			PID:          snap.PID,
+			LastSeq:      snap.LastSeq,
+			Code:         errCode,
+			Error:        mErr.Error(),
+			Committed:    true,
+			CommittedSeq: seq,
+		})
+		return true
+	}
+
+	if afterCommitRunningManifestForTest != nil {
+		afterCommitRunningManifestForTest(seq)
+	}
+	expiredAfterCommit := !deadlineNow().Before(s.deadline)
+	if !expiredAfterCommit {
+		if hErr := s.enqueueHookLocked(frameEventFromLatest(pub.Latest)); hErr != nil {
+			errCode := postCommitErrorCode(hErr)
+			_ = s.requestStopLocked(StateError, errCode, hErr.Error())
+			snap := s.snapshotManifest()
+			s.pubMu.Unlock()
+			replyAndClear(ControlResponse{
+				OK:           false,
+				SeriesID:     s.seriesID,
+				State:        snap.State,
+				PID:          snap.PID,
+				LastSeq:      snap.LastSeq,
+				Code:         errCode,
+				Error:        hErr.Error(),
+				Committed:    true,
+				CommittedSeq: seq,
+			})
+			return true
+		}
+	} else {
+		if stopErr := s.requestStopLocked(StateCompleted, "", ""); stopErr != nil {
+			snap := s.snapshotManifest()
+			s.pubMu.Unlock()
+			replyAndClear(ControlResponse{
+				OK:           false,
+				SeriesID:     s.seriesID,
+				State:        snap.State,
+				PID:          snap.PID,
+				LastSeq:      snap.LastSeq,
+				Code:         CodeStorageError,
+				Error:        stopErr.Error(),
+				Committed:    true,
+				CommittedSeq: seq,
+			})
+			return true
+		}
+	}
+
+	snap := s.snapshotManifest()
+	latestCopy := pub.Latest
+	s.pubMu.Unlock()
+	replyAndClear(ControlResponse{
+		OK:       true,
+		SeriesID: s.seriesID,
+		State:    snap.State,
+		PID:      snap.PID,
+		LastSeq:  snap.LastSeq,
+		Latest:   &latestCopy,
+		Series:   &snap,
+	})
+	return expiredAfterCommit
 }
 
 func frameEventFromLatest(m LatestManifest) FrameEvent {
@@ -1069,11 +1599,11 @@ func (s *supervisor) finalState() SeriesState {
 
 func (s *supervisor) requestStop(want SeriesState, code Code, msg string) {
 	s.pubMu.Lock()
-	s.requestStopLocked(want, code, msg)
+	_ = s.requestStopLocked(want, code, msg)
 	s.pubMu.Unlock()
 }
 
-func (s *supervisor) requestStopLocked(want SeriesState, code Code, msg string) {
+func (s *supervisor) requestStopLocked(want SeriesState, code Code, msg string) error {
 	// Close hook admission and drop pending work strictly at the serialized stop
 	// transition BEFORE persisting stopping manifest so a finishing hook cannot pop new work.
 	if s.hookWorker != nil {
@@ -1104,12 +1634,15 @@ func (s *supervisor) requestStopLocked(want SeriesState, code Code, msg string) 
 	}
 	s.mu.Unlock()
 
+	var persistErr error
 	if needPersistStopping {
 		if mErr := s.commitManifest(); mErr != nil {
 			s.recordFatalErr(mErr)
+			persistErr = mErr
 		}
 	}
 	s.lifeCancel()
+	return persistErr
 }
 
 func (s *supervisor) markRunningLocked(pub PublishResult) {
@@ -1235,6 +1768,11 @@ func (s *supervisor) commitManifest() error {
 	s.manifestMu.Lock()
 	defer s.manifestMu.Unlock()
 	snap := s.snapshotManifest()
+	if beforeCommitManifestForTest != nil {
+		if err := beforeCommitManifestForTest(snap.State, snap.LastSeq); err != nil {
+			return err
+		}
+	}
 	return s.store.WriteAtomicJSON("series.json", snap)
 }
 
@@ -1285,6 +1823,98 @@ func (s *supervisor) handleControl(req ControlRequest) ControlResponse {
 			PID:      os.Getpid(),
 			LastSeq:  snap.LastSeq,
 		}
+	case "snap":
+		if !s.cfg.Manual {
+			snap := s.snapshotManifest()
+			return ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     CodeNotManualSeries,
+				Error:    "series snap is only supported on manual-mode series (started with --manual)",
+			}
+		}
+		if req.SeriesID == "" || req.SeriesID != s.seriesID {
+			snap := s.snapshotManifest()
+			return ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     CodeSeriesIDMismatch,
+				Error:    fmt.Sprintf("active series_id is %q, not %q", s.seriesID, req.SeriesID),
+			}
+		}
+		reqTimeout, tErr := clampControlSnapTimeout(req.TimeoutMS)
+		if tErr != nil {
+			snap := s.snapshotManifest()
+			return ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     ErrorCodeOf(tErr),
+				Error:    tErr.Error(),
+			}
+		}
+
+		s.mu.Lock()
+		state := s.manifest.State
+		pid := s.manifest.PID
+		lastSeq := s.manifest.LastSeq
+		if s.stopping || state == StateStopping || state.IsTerminal() || !deadlineNow().Before(s.deadline) {
+			s.mu.Unlock()
+			return ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    state,
+				PID:      pid,
+				LastSeq:  lastSeq,
+				Code:     CodeSeriesNotRunning,
+				Error:    fmt.Sprintf("series %q is not running (state=%s)", s.seriesID, state),
+			}
+		}
+		if !s.manualReady || state != StateRunning || s.snapInFlight {
+			s.mu.Unlock()
+			return ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    state,
+				PID:      pid,
+				LastSeq:  lastSeq,
+				Code:     CodeCaptureBusy,
+				Error:    "manual series capture already in progress",
+			}
+		}
+		s.snapInFlight = true
+		s.mu.Unlock()
+
+		mReq := manualSnapReq{
+			timeout: reqTimeout,
+			replyCh: make(chan ControlResponse, 1),
+		}
+		select {
+		case s.manualSnapCh <- mReq:
+			// Main loop accepted mReq via unbuffered rendezvous and now exclusively owns
+			// clearing snapInFlight and delivering one settlement reply on mReq.replyCh.
+		case <-s.loopDone:
+			s.clearSnapInFlight()
+			snap := s.snapshotManifest()
+			return ControlResponse{
+				OK:       false,
+				SeriesID: s.seriesID,
+				State:    snap.State,
+				PID:      snap.PID,
+				LastSeq:  snap.LastSeq,
+				Code:     CodeSeriesNotRunning,
+				Error:    "series stopped before manual snap could execute",
+			}
+		}
+		return <-mReq.replyCh
 	default:
 		return ControlResponse{
 			OK:    false,
@@ -1292,6 +1922,327 @@ func (s *supervisor) handleControl(req ControlRequest) ControlResponse {
 			Error: fmt.Sprintf("unknown control op %q", req.Op),
 		}
 	}
+}
+
+func reconcileLockAndSeriesCtx(ctx context.Context, store *DirStore, pinnedID *string, deadline time.Time) (bool, *SeriesManifest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var held bool
+	var series *SeriesManifest
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return false, nil, NewError(CodeCaptureTimeout, "series snap canceled during lock probe", err)
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return false, nil, NewError(CodeCaptureTimeout, "series snap deadline expired during lock probe", nil)
+		}
+		sBefore, bErr := store.ReadSeries()
+		if bErr != nil && !errors.Is(bErr, os.ErrNotExist) {
+			return false, nil, bErr
+		}
+		if sBefore != nil {
+			if err := validateSeriesManifest(sBefore); err != nil {
+				return false, nil, err
+			}
+			// Pin the first validated manifest ID strictly BEFORE probing the lock; reject any differing ID.
+			if pinnedID != nil {
+				if *pinnedID == "" {
+					*pinnedID = sBefore.SeriesID
+				} else if sBefore.SeriesID != *pinnedID {
+					return false, nil, NewError(CodeSeriesIDMismatch, fmt.Sprintf("active series_id is %q, not %q", sBefore.SeriesID, *pinnedID), nil)
+				}
+			}
+		}
+		var pErr error
+		held, pErr = store.ProbeLock()
+		if pErr != nil {
+			return false, nil, pErr
+		}
+		sAfter, aErr := store.ReadSeries()
+		if aErr != nil && !errors.Is(aErr, os.ErrNotExist) {
+			return false, nil, aErr
+		}
+		if sAfter != nil {
+			if err := validateSeriesManifest(sAfter); err != nil {
+				return false, nil, err
+			}
+			if pinnedID != nil {
+				if *pinnedID == "" {
+					*pinnedID = sAfter.SeriesID
+				} else if sAfter.SeriesID != *pinnedID {
+					return false, nil, NewError(CodeSeriesIDMismatch, fmt.Sprintf("active series_id is %q, not %q", sAfter.SeriesID, *pinnedID), nil)
+				}
+			}
+		}
+		series = sAfter
+		same := (sBefore == nil && sAfter == nil) || (sBefore != nil && sAfter != nil && sBefore.SeriesID == sAfter.SeriesID && sBefore.State == sAfter.State && sBefore.Mode == sAfter.Mode)
+		if same {
+			if err := ctx.Err(); err != nil {
+				return false, nil, NewError(CodeCaptureTimeout, "series snap canceled after lock probe", err)
+			}
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				return false, nil, NewError(CodeCaptureTimeout, "series snap deadline expired after lock probe", nil)
+			}
+			return held, series, nil
+		}
+		if attempt+1 < 3 {
+			wait := 10 * time.Millisecond
+			if !deadline.IsZero() {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					return false, nil, NewError(CodeCaptureTimeout, "series snap deadline expired during lock reconciliation", nil)
+				}
+				if rem < wait {
+					wait = rem
+				}
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, nil, NewError(CodeCaptureTimeout, "series snap canceled during lock reconciliation", ctx.Err())
+			case <-timer.C:
+			}
+		}
+	}
+	return false, nil, NewError(CodeStorageError, "series.json changed concurrently during lock probe", nil)
+}
+
+func classifyNonActiveSeriesSnap(held bool, series *SeriesManifest, targetID string, hasSock bool) error {
+	if !held {
+		if series == nil {
+			return NewError(CodeSeriesNotFound, "no series.json found in output directory", nil)
+		}
+		if targetID != "" && series.SeriesID != targetID {
+			return NewError(CodeSeriesIDMismatch, fmt.Sprintf("recorded series_id is %q, not %q", series.SeriesID, targetID), nil)
+		}
+		if !series.State.IsTerminal() {
+			return NewError(CodeUncertainCleanup, fmt.Sprintf("series %q lock is free while state is %q; supervisor died abnormally and child cleanup cannot be verified", series.SeriesID, series.State), nil)
+		}
+		return NewError(CodeSeriesNotRunning, fmt.Sprintf("series %q is not running (state=%s)", series.SeriesID, series.State), nil)
+	}
+
+	if series == nil {
+		if targetID != "" {
+			return NewError(CodeSeriesNotFound, "no series.json found in output directory", nil)
+		}
+		return NewError(CodeSeriesNotRunning, "series.lock is held without an active manual series", nil)
+	}
+	if targetID != "" && series.SeriesID != targetID {
+		return NewError(CodeSeriesIDMismatch, fmt.Sprintf("active series_id is %q, not %q", series.SeriesID, targetID), nil)
+	}
+	if series.State == StateStopping || series.State.IsTerminal() {
+		return NewError(CodeSeriesNotRunning, fmt.Sprintf("series %q is not running (state=%s)", series.SeriesID, series.State), nil)
+	}
+	if series.State == StateStarting {
+		if series.Mode == ModeManual {
+			return NewError(CodeCaptureBusy, "manual series readiness capture still in progress", nil)
+		}
+		// Never classify not_manual_series without live control listener verification.
+		return NewError(CodeSeriesNotRunning, fmt.Sprintf("series %q control socket is not available during startup", series.SeriesID), nil)
+	}
+	if !hasSock {
+		return NewError(CodeSeriesNotRunning, fmt.Sprintf("series %q control socket is not available", series.SeriesID), nil)
+	}
+	return NewError(CodeSeriesNotRunning, fmt.Sprintf("series %q is not running (state=%s)", series.SeriesID, series.State), nil)
+}
+
+// SnapSeries triggers a single on-demand capture on a running manual-mode series
+// over 0600 control.sock, pinning target_series_id on the first validated manifest
+// read, validating manifest/socket custody, refusing periodic/non-running/mismatched
+// targets under one absolute RPC deadline, never auto-replaying indeterminate
+// post-dispatch RPCs, and returning correlated latest + series manifests.
+func SnapSeries(ctx context.Context, cfg SeriesSnapConfig) (SeriesSnapReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ValidateCredentials(); err != nil {
+		return SeriesSnapReport{}, err
+	}
+	if cfg.Timeout <= 0 {
+		return SeriesSnapReport{}, NewError(CodeInvalidArgs, "--timeout must be > 0", nil)
+	}
+	canon, err := ResolveOutDirConfig(cfg.Name, cfg.OutDir)
+	if err != nil {
+		return SeriesSnapReport{}, err
+	}
+	store, err := OpenRootReadOnly(canon)
+	if err != nil {
+		return SeriesSnapReport{}, err
+	}
+	defer store.Close()
+
+	if err := ctx.Err(); err != nil {
+		return SeriesSnapReport{}, NewError(CodeCaptureTimeout, "series snap context already canceled", err)
+	}
+	deadline := time.Now().Add(cfg.Timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+
+	// Pin targetID strictly on the first validated manifest read (or explicit --series-id).
+	targetID := cfg.SeriesID
+	held, series, err := reconcileLockAndSeriesCtx(ctx, store, &targetID, deadline)
+	if err != nil {
+		return SeriesSnapReport{}, err
+	}
+	hasSock, sockErr := store.ProbeControlSocket()
+	if sockErr != nil {
+		return SeriesSnapReport{}, sockErr
+	}
+	if !held || series == nil {
+		return SeriesSnapReport{}, classifyNonActiveSeriesSnap(held, series, targetID, hasSock)
+	}
+
+	// If lock appeared held but control.sock is initially absent, reconcile lock, manifest,
+	// and socket once more retaining targetID so disappearance never classifies from stale state.
+	if !hasSock {
+		held, series, err = reconcileLockAndSeriesCtx(ctx, store, &targetID, deadline)
+		if err != nil {
+			return SeriesSnapReport{}, err
+		}
+		hasSock, sockErr = store.ProbeControlSocket()
+		if sockErr != nil {
+			return SeriesSnapReport{}, sockErr
+		}
+		if !held || series == nil || !hasSock {
+			return SeriesSnapReport{}, classifyNonActiveSeriesSnap(held, series, targetID, hasSock)
+		}
+	}
+
+	if series.State == StateStopping || series.State.IsTerminal() {
+		return SeriesSnapReport{}, classifyNonActiveSeriesSnap(true, series, targetID, hasSock)
+	}
+
+	if series.Mode != ModeManual {
+		stResp, _, stErr := DialControlCtx(ctx, store.OutFD(), canon, ControlRequest{Op: "status", SeriesID: targetID}, deadline, CodeCaptureTimeout)
+		if stErr == nil && stResp.OK {
+			if stResp.SeriesID == "" {
+				return SeriesSnapReport{}, NewError(CodeStorageError, "control status response missing series_id", nil)
+			}
+			if stResp.SeriesID != targetID {
+				return SeriesSnapReport{}, NewError(CodeSeriesIDMismatch, fmt.Sprintf("active series_id is %q, not %q", stResp.SeriesID, targetID), nil)
+			}
+			if stResp.State == StateStopping || stResp.State.IsTerminal() {
+				return SeriesSnapReport{}, NewError(CodeSeriesNotRunning, fmt.Sprintf("series %q is not running (state=%s)", targetID, stResp.State), nil)
+			}
+			if stResp.State != StateStarting && stResp.State != StateRunning {
+				return SeriesSnapReport{}, NewError(CodeStorageError, fmt.Sprintf("control status response has invalid state %q", stResp.State), nil)
+			}
+			return SeriesSnapReport{}, NewError(CodeNotManualSeries, "series snap is only supported on manual-mode series (started with --manual)", nil)
+		}
+		if stErr != nil && !isTransientControlDisconnect(stErr) {
+			return SeriesSnapReport{}, stErr
+		}
+		h2, s2, rErr := reconcileLockAndSeriesCtx(ctx, store, &targetID, deadline)
+		if rErr != nil {
+			return SeriesSnapReport{}, rErr
+		}
+		hs2, hsErr := store.ProbeControlSocket()
+		if hsErr != nil {
+			return SeriesSnapReport{}, hsErr
+		}
+		return SeriesSnapReport{}, classifyNonActiveSeriesSnap(h2, s2, targetID, hs2)
+	}
+
+	resp, dispatched, dErr := DialControlCtx(ctx, store.OutFD(), canon, ControlRequest{
+		Op:       "snap",
+		SeriesID: targetID,
+	}, deadline, CodeCaptureTimeout)
+	if dErr != nil {
+		if !dispatched && isTransientControlDisconnect(dErr) {
+			h2, s2, rErr := reconcileLockAndSeriesCtx(ctx, store, &targetID, deadline)
+			if rErr != nil {
+				return SeriesSnapReport{}, rErr
+			}
+			hs2, hsErr := store.ProbeControlSocket()
+			if hsErr != nil {
+				return SeriesSnapReport{}, hsErr
+			}
+			return SeriesSnapReport{}, classifyNonActiveSeriesSnap(h2, s2, targetID, hs2)
+		}
+		if dispatched {
+			if ErrorCodeOf(dErr) == CodeCaptureTimeout {
+				return SeriesSnapReport{}, NewError(CodeCaptureTimeout, "manual snap timed out after dispatch; supervisor capture or publication may still complete", dErr)
+			}
+			if isTransientControlDisconnect(dErr) {
+				// Corroborate abnormal death ONLY within the caller's remaining absolute deadline;
+				// never extend an exhausted RPC budget.
+				if ctx.Err() == nil && time.Now().Before(deadline) {
+					probeID := targetID
+					h2, s2, rErr := reconcileLockAndSeriesCtx(ctx, store, &probeID, deadline)
+					if rErr == nil && !h2 && s2 != nil && s2.SeriesID == targetID && !s2.State.IsTerminal() {
+						return SeriesSnapReport{}, NewError(CodeUncertainCleanup, fmt.Sprintf("series %q lock is free while state is %q after control disconnect; supervisor died abnormally", s2.SeriesID, s2.State), dErr)
+					}
+				}
+				return SeriesSnapReport{}, NewError(CodeStorageError, "control.sock disconnected after manual snap dispatch; supervisor capture or publication may still complete", dErr)
+			}
+		}
+		return SeriesSnapReport{}, dErr
+	}
+
+	if !resp.OK {
+		return SeriesSnapReport{}, validateControlErrorResponse(targetID, resp)
+	}
+
+	if resp.SeriesID != targetID ||
+		resp.PID <= 0 ||
+		resp.Latest == nil ||
+		validateLatestManifest(canon, resp.Latest) != nil ||
+		resp.Latest.SeriesID != targetID ||
+		resp.Latest.Seq < 2 ||
+		resp.Series == nil ||
+		validateSeriesManifest(resp.Series) != nil ||
+		resp.Series.SeriesID != targetID ||
+		resp.Series.Mode != ModeManual ||
+		resp.Series.PID != resp.PID ||
+		resp.State != resp.Series.State ||
+		(resp.State != StateRunning && resp.State != StateStopping) ||
+		resp.Series.LastSeq != resp.Latest.Seq ||
+		resp.LastSeq != resp.Latest.Seq {
+		return SeriesSnapReport{}, NewError(CodeStorageError, "incomplete or inconsistent manual snap control response", nil)
+	}
+
+	return SeriesSnapReport{
+		OutDir:   canon,
+		SeriesID: resp.SeriesID,
+		Latest:   resp.Latest,
+		Series:   resp.Series,
+	}, nil
+}
+
+func validateControlErrorResponse(targetID string, resp ControlResponse) error {
+	code := resp.Code
+	if code == "" || !code.IsValid() {
+		return NewError(CodeStorageError, fmt.Sprintf("unregistered or missing control error code %q", resp.Code), nil)
+	}
+	if code == CodeUncertainCleanup {
+		// uncertain_cleanup MUST be derived solely from corroborated local free-lock state, never peer claims.
+		return NewError(CodeStorageError, "unexpected peer-supplied uncertain_cleanup control response", nil)
+	}
+	if code == CodeSeriesIDMismatch {
+		if resp.SeriesID == "" || resp.Committed || resp.CommittedSeq != 0 {
+			return NewError(CodeStorageError, "inconsistent series_id_mismatch control response", nil)
+		}
+		return NewError(CodeSeriesIDMismatch, resp.Error, nil)
+	}
+	if resp.SeriesID == "" || resp.SeriesID != targetID {
+		return NewError(CodeStorageError, fmt.Sprintf("control error response series_id %q does not match target %q", resp.SeriesID, targetID), nil)
+	}
+	if resp.Committed {
+		if resp.CommittedSeq < 2 ||
+			(resp.LastSeq != 0 && resp.LastSeq != resp.CommittedSeq) ||
+			(resp.Series != nil && resp.Series.LastSeq != resp.CommittedSeq) ||
+			!code.IsPostCommitError() {
+			return NewError(CodeStorageError, "inconsistent commitment metadata in manual snap error response", nil)
+		}
+		return NewCommittedError(code, resp.Error, resp.CommittedSeq, nil)
+	}
+	if resp.CommittedSeq != 0 {
+		return NewError(CodeStorageError, "control error response set committed_seq without committed=true", nil)
+	}
+	return NewError(code, resp.Error, nil)
 }
 
 // StatusSeries inspects series.lock, control.sock, series.json, and latest.json

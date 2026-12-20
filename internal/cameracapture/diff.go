@@ -288,6 +288,7 @@ func EncodeDiffOverlayJPEG(preview image.Image, mask DiffTileMask, quality int) 
 }
 
 type DiffTracker struct {
+	manual          bool
 	minDiff         float64
 	maxSkipInterval time.Duration
 	hasEmitted      bool
@@ -297,7 +298,12 @@ type DiffTracker struct {
 }
 
 func NewDiffTracker(cfg DiffConfig) *DiffTracker {
+	return NewDiffTrackerForMode(cfg, false)
+}
+
+func NewDiffTrackerForMode(cfg DiffConfig, manual bool) *DiffTracker {
 	return &DiffTracker{
+		manual:          manual,
 		minDiff:         cfg.MinDiff,
 		maxSkipInterval: cfg.MaxSkipInterval,
 	}
@@ -305,10 +311,11 @@ func NewDiffTracker(cfg DiffConfig) *DiffTracker {
 
 // Evaluate validates curr before baseline access, scores curr against the last
 // emitted baseline (even on forced emissions), applies --min-diff / forced N+1
-// confirmation / --max-skip-interval, fails open on eval errors or dimension
-// mismatch, and updates baseline & pendingConfirm ONLY in CommitEmitted.
+// confirmation / --max-skip-interval (periodic mode) or always-emit semantics
+// (manual mode), fails open on eval errors or dimension mismatch, and updates
+// baseline & pendingConfirm ONLY in CommitEmitted.
 func (d *DiffTracker) Evaluate(curr image.Image, now time.Time) DiffDecision {
-	wasPending := d.minDiff > 0 && d.pendingConfirm
+	wasPending := !d.manual && d.minDiff > 0 && d.pendingConfirm
 
 	// Validate curr BEFORE baseline access (applies to both minDiff==0 and minDiff>0).
 	if !isValidImage(curr) {
@@ -373,6 +380,15 @@ func (d *DiffTracker) Evaluate(curr image.Image, now time.Time) DiffDecision {
 			ForcedConfirm: wasPending,
 		}
 	}
+	if d.manual {
+		return DiffDecision{
+			Emit:         true,
+			Changed:      false,
+			DiffScore:    score,
+			GlobalMAD:    mad,
+			MaxTileDelta: tile,
+		}
+	}
 	if d.pendingConfirm {
 		return DiffDecision{
 			Emit:          true,
@@ -410,7 +426,7 @@ func (d *DiffTracker) CommitEmitted(curr image.Image, dec DiffDecision, now time
 		d.baseline = nil
 	}
 	d.lastEmittedAt = now
-	if d.minDiff > 0 {
+	if !d.manual && d.minDiff > 0 {
 		// Rearm confirmation strictly from whether THIS emitted frame changed
 		// (so if forced N+1 also changed, N+2 is forced to confirm stability).
 		d.pendingConfirm = dec.Changed

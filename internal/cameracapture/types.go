@@ -19,35 +19,39 @@ const (
 	SchemaLatest = "mac-camera-latest/v1"
 	SchemaSeries = "mac-camera-series/v1"
 
-	DefaultFFmpegPath      = "/opt/homebrew/bin/ffmpeg"
-	DefaultName            = "default"
-	DefaultWarmupFrames    = 15
-	DefaultPreviewWidth    = 1280
-	DefaultJPEGQuality     = 85
-	DefaultCaptureTimeout  = 20 * time.Second
-	DefaultListTimeout     = 10 * time.Second
-	DefaultInterval        = 20 * time.Second
-	DefaultDuration        = 30 * time.Minute
-	MaxDuration            = 24 * time.Hour
-	MinInterval            = 1 * time.Second
-	DefaultMinDiff         = 0.0
-	DefaultMaxSkipInterval = 120 * time.Second
-	DefaultHookTimeout     = 10 * time.Second
-	DefaultStopTimeout     = 15 * time.Second
-	DefaultMaxFrames       = 400
-	DefaultMaxBytes        = int64(2) << 30 // 2 GiB
-	DefaultMinRetain       = 10
-	MinMaxBytes            = int64(4096)
+	DefaultFFmpegPath        = "/opt/homebrew/bin/ffmpeg"
+	DefaultName              = "default"
+	DefaultWarmupFrames      = 15
+	DefaultPreviewWidth      = 1280
+	DefaultJPEGQuality       = 85
+	DefaultCaptureTimeout    = 20 * time.Second
+	DefaultListTimeout       = 10 * time.Second
+	DefaultInterval          = 20 * time.Second
+	DefaultDuration          = 30 * time.Minute
+	MaxDuration              = 24 * time.Hour
+	MinInterval              = 1 * time.Second
+	DefaultMinDiff           = 0.0
+	DefaultMaxSkipInterval   = 120 * time.Second
+	DefaultHookTimeout       = 10 * time.Second
+	DefaultStopTimeout       = 15 * time.Second
+	DefaultSeriesSnapTimeout = 30 * time.Second
+	MaxCaptureTimeout        = 5 * time.Minute
+	DefaultMaxFrames         = 400
+	DefaultMaxBytes          = int64(2) << 30 // 2 GiB
+	DefaultMinRetain         = 10
+	MinMaxBytes              = int64(4096)
 
-	MaxJPEGStreamBytes   = 32 << 20 // 32 MiB stdout cap for FFmpeg pipe:1
-	MaxFFmpegStderr      = 256 << 10
-	MaxHookOutputBytes   = 64 << 10
-	MaxManifestJSONBytes = 4 << 20 // 4 MiB shared read/write cap for manifests
-	MaxImageDimension    = 8192
-	MaxImagePixels     = 32_000_000 // exact 32 MP ceiling per SPEC-008
-	MaxWarmupFrames    = 300
-	MaxControlLineSize = 4096
-	MaxDarwinSunPath   = 104 // darwin sockaddr_un.sun_path including NUL
+	MaxJPEGStreamBytes         = 32 << 20 // 32 MiB stdout cap for FFmpeg pipe:1
+	MaxFFmpegStderr            = 256 << 10
+	MaxHookOutputBytes         = 64 << 10
+	MaxManifestJSONBytes       = 4 << 20 // 4 MiB shared read/write cap for manifests
+	MaxImageDimension          = 8192
+	MaxImagePixels             = 32_000_000 // exact 32 MP ceiling per SPEC-008
+	MaxWarmupFrames            = 300
+	MaxControlRequestLineSize  = 4096
+	MaxControlResponseLineSize = 128 << 10 // 128 KiB bounded response cap for manual snap manifests
+	MaxControlLineSize         = MaxControlRequestLineSize
+	MaxDarwinSunPath           = 104 // darwin sockaddr_un.sun_path including NUL
 
 	RetentionWarningMinRetainExceedsMaxBytes = "min_retain_exceeds_max_bytes"
 
@@ -82,11 +86,14 @@ const (
 	CodeSeriesAlreadyRunning     Code = "series_already_running"
 	CodeSeriesNotFound           Code = "series_not_found"
 	CodeSeriesIDMismatch         Code = "series_id_mismatch"
+	CodeNotManualSeries          Code = "not_manual_series"
+	CodeSeriesNotRunning         Code = "series_not_running"
 
 	// Runtime errors (exit 1)
 	CodeMaxBytesExceeded      Code = "max_bytes_exceeded"
 	CodeFFmpegFailed          Code = "ffmpeg_failed"
 	CodeCaptureTimeout        Code = "capture_timeout"
+	CodeCaptureBusy           Code = "capture_busy"
 	CodeFrameDecodeFailed     Code = "frame_decode_failed"
 	CodeExposureUnstable      Code = "exposure_unstable"
 	CodeStorageError          Code = "storage_error"
@@ -114,21 +121,65 @@ func (c Code) IsRefusal() bool {
 		CodeRetentionPolicyConflict,
 		CodeSeriesAlreadyRunning,
 		CodeSeriesNotFound,
-		CodeSeriesIDMismatch:
+		CodeSeriesIDMismatch,
+		CodeNotManualSeries,
+		CodeSeriesNotRunning:
 		return true
 	default:
 		return false
 	}
 }
 
+func (c Code) IsValid() bool {
+	if c.IsRefusal() {
+		return true
+	}
+	switch c {
+	case CodeMaxBytesExceeded,
+		CodeFFmpegFailed,
+		CodeCaptureTimeout,
+		CodeCaptureBusy,
+		CodeFrameDecodeFailed,
+		CodeExposureUnstable,
+		CodeStorageError,
+		CodeSupervisorStartFailed,
+		CodeStopTimeout,
+		CodeUncertainCleanup:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c Code) IsPostCommitError() bool {
+	return c == CodeStorageError || c == CodeCaptureTimeout
+}
+
 type Error struct {
-	Code    Code
-	Message string
-	Err     error
+	Code         Code
+	Message      string
+	Err          error
+	Committed    bool
+	CommittedSeq int64
 }
 
 func NewError(code Code, msg string, err error) *Error {
 	return &Error{Code: code, Message: msg, Err: err}
+}
+
+func NewCommittedError(code Code, msg string, seq int64, err error) *Error {
+	return &Error{Code: code, Message: msg, Err: err, Committed: true, CommittedSeq: seq}
+}
+
+func CommittedInfoOf(err error) (bool, int64) {
+	if err == nil {
+		return false, 0
+	}
+	var ce *Error
+	if errors.As(err, &ce) && ce.Committed {
+		return true, ce.CommittedSeq
+	}
+	return false, 0
 }
 
 func (e *Error) Error() string {
@@ -183,6 +234,13 @@ type DeviceInventory struct {
 	Audios  []CameraDevice `json:"-"`
 }
 
+type SeriesMode string
+
+const (
+	ModePeriodic SeriesMode = "periodic"
+	ModeManual   SeriesMode = "manual"
+)
+
 type SeriesState string
 
 const (
@@ -206,18 +264,18 @@ type RetentionConfig struct {
 }
 
 type CaptureConfig struct {
-	Device         string        `json:"device"`
-	Name           string        `json:"name"`
-	OutDir         string        `json:"out_dir"`
-	Size           string        `json:"size,omitempty"`
-	FPS            int           `json:"fps,omitempty"`
-	PixelFormat    string        `json:"pixel_format,omitempty"`
-	WarmupFrames   int           `json:"warmup_frames"`
-	PreviewWidth   int           `json:"preview_width"`
-	JPEGQuality    int           `json:"jpeg_quality"`
-	CaptureTimeout time.Duration `json:"capture_timeout"`
-	AllowDark      bool          `json:"allow_dark"`
-	FFmpegPath     string        `json:"ffmpeg_path"`
+	Device         string          `json:"device"`
+	Name           string          `json:"name"`
+	OutDir         string          `json:"out_dir"`
+	Size           string          `json:"size,omitempty"`
+	FPS            int             `json:"fps,omitempty"`
+	PixelFormat    string          `json:"pixel_format,omitempty"`
+	WarmupFrames   int             `json:"warmup_frames"`
+	PreviewWidth   int             `json:"preview_width"`
+	JPEGQuality    int             `json:"jpeg_quality"`
+	CaptureTimeout time.Duration   `json:"capture_timeout"`
+	AllowDark      bool            `json:"allow_dark"`
+	FFmpegPath     string          `json:"ffmpeg_path"`
 	Retention      RetentionConfig `json:"retention"`
 }
 
@@ -244,12 +302,14 @@ type DiffConfig struct {
 }
 
 type SeriesConfig struct {
-	Capture         CaptureConfig `json:"capture"`
-	Interval        time.Duration `json:"interval"`
-	Duration        time.Duration `json:"duration"`
-	Diff            DiffConfig    `json:"diff"`
-	Hook            HookConfig    `json:"hook"`
-	StartTimeout    time.Duration `json:"start_timeout,omitempty"`
+	Capture      CaptureConfig `json:"capture"`
+	Manual       bool          `json:"manual,omitempty"`
+	Interval     time.Duration `json:"interval"`
+	IntervalSet  bool          `json:"interval_set,omitempty"`
+	Duration     time.Duration `json:"duration"`
+	Diff         DiffConfig    `json:"diff"`
+	Hook         HookConfig    `json:"hook"`
+	StartTimeout time.Duration `json:"start_timeout,omitempty"`
 }
 
 type StopConfig struct {
@@ -257,6 +317,20 @@ type StopConfig struct {
 	OutDir   string
 	SeriesID string
 	Timeout  time.Duration
+}
+
+type SeriesSnapConfig struct {
+	Name     string
+	OutDir   string
+	SeriesID string
+	Timeout  time.Duration
+}
+
+type SeriesSnapReport struct {
+	OutDir   string          `json:"out_dir"`
+	SeriesID string          `json:"series_id"`
+	Latest   *LatestManifest `json:"latest"`
+	Series   *SeriesManifest `json:"series"`
 }
 
 type FrameEvent struct {
@@ -313,6 +387,7 @@ type LatestManifest struct {
 type SeriesManifest struct {
 	Schema               string       `json:"schema"`
 	SeriesID             string       `json:"series_id"`
+	Mode                 SeriesMode   `json:"mode"`
 	State                SeriesState  `json:"state"`
 	PID                  int          `json:"pid"`
 	Device               CameraDevice `json:"device"`
@@ -349,18 +424,23 @@ type SeriesManifest struct {
 }
 
 type ControlRequest struct {
-	Op       string `json:"op"`
-	SeriesID string `json:"series_id,omitempty"`
+	Op        string `json:"op"`
+	SeriesID  string `json:"series_id,omitempty"`
+	TimeoutMS int64  `json:"timeout_ms,omitempty"`
 }
 
 type ControlResponse struct {
-	OK       bool        `json:"ok"`
-	SeriesID string      `json:"series_id,omitempty"`
-	State    SeriesState `json:"state,omitempty"`
-	PID      int         `json:"pid,omitempty"`
-	LastSeq  int64       `json:"last_seq"`
-	Code     Code        `json:"code,omitempty"`
-	Error    string      `json:"error,omitempty"`
+	OK           bool            `json:"ok"`
+	SeriesID     string          `json:"series_id,omitempty"`
+	State        SeriesState     `json:"state,omitempty"`
+	PID          int             `json:"pid,omitempty"`
+	LastSeq      int64           `json:"last_seq"`
+	Latest       *LatestManifest `json:"latest,omitempty"`
+	Series       *SeriesManifest `json:"series,omitempty"`
+	Code         Code            `json:"code,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	Committed    bool            `json:"committed,omitempty"`
+	CommittedSeq int64           `json:"committed_seq,omitempty"`
 }
 
 type ReadinessReply struct {
@@ -572,9 +652,6 @@ func ValidateSeriesConfig(c *SeriesConfig) error {
 	if err := ValidateCaptureConfig(&c.Capture); err != nil {
 		return err
 	}
-	if c.Interval < MinInterval {
-		return NewError(CodeInvalidArgs, "--interval must be >= 1s", nil)
-	}
 	if c.Duration <= 0 || c.Duration > MaxDuration {
 		return NewError(CodeInvalidArgs, "--duration must be in (0, 24h]", nil)
 	}
@@ -587,19 +664,31 @@ func ValidateSeriesConfig(c *SeriesConfig) error {
 	if c.Diff.DiffOverlay && c.Diff.MinDiff == 0 {
 		return NewError(CodeInvalidArgs, "--diff-overlay requires --min-diff > 0", nil)
 	}
-	if c.Diff.MinDiff > 0 {
-		if c.Duration < c.Interval {
-			return NewError(CodeInvalidArgs, "--duration must be >= --interval when --min-diff > 0", nil)
+	if c.Manual {
+		if c.IntervalSet || c.Interval != 0 {
+			return NewError(CodeInvalidArgs, "--manual cannot be combined with --interval", nil)
 		}
-		if !c.Diff.MaxSkipIntervalSet {
-			if c.Duration < DefaultMaxSkipInterval {
-				c.Diff.MaxSkipInterval = c.Duration
-			} else {
-				c.Diff.MaxSkipInterval = DefaultMaxSkipInterval
+		if c.Diff.MaxSkipIntervalSet || c.Diff.MaxSkipInterval != 0 {
+			return NewError(CodeInvalidArgs, "--manual cannot be combined with --max-skip-interval", nil)
+		}
+	} else {
+		if c.Interval < MinInterval {
+			return NewError(CodeInvalidArgs, "--interval must be >= 1s", nil)
+		}
+		if c.Diff.MinDiff > 0 {
+			if c.Duration < c.Interval {
+				return NewError(CodeInvalidArgs, "--duration must be >= --interval when --min-diff > 0", nil)
 			}
-		}
-		if c.Diff.MaxSkipInterval < c.Interval || c.Diff.MaxSkipInterval > c.Duration {
-			return NewError(CodeInvalidArgs, "--max-skip-interval must be in [--interval, --duration] when --min-diff > 0", nil)
+			if !c.Diff.MaxSkipIntervalSet {
+				if c.Duration < DefaultMaxSkipInterval {
+					c.Diff.MaxSkipInterval = c.Duration
+				} else {
+					c.Diff.MaxSkipInterval = DefaultMaxSkipInterval
+				}
+			}
+			if c.Diff.MaxSkipInterval < c.Interval || c.Diff.MaxSkipInterval > c.Duration {
+				return NewError(CodeInvalidArgs, "--max-skip-interval must be in [--interval, --duration] when --min-diff > 0", nil)
+			}
 		}
 	}
 	if c.Hook.Path != "" {

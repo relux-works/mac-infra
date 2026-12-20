@@ -864,7 +864,7 @@ func TestSeriesGoldenWireJSONFields(t *testing.T) {
 	if err := json.Unmarshal(rawM, &mMap); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"diff_overlay", "diff_warnings", "last_diff_warning", "last_seq", "last_retention_warning", "last_error_code", "last_error"} {
+	for _, key := range []string{"mode", "diff_overlay", "diff_warnings", "last_diff_warning", "last_seq", "last_retention_warning", "last_error_code", "last_error"} {
 		if _, ok := mMap[key]; !ok {
 			t.Fatalf("SeriesManifest JSON omitted required zero-valued field %q: %s", key, string(rawM))
 		}

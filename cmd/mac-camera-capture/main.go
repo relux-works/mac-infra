@@ -110,7 +110,7 @@ func printUsage(w io.Writer) error {
 		"Usage:",
 		"  mac-camera-capture devices [--json] [--ffmpeg PATH] [--timeout DUR]",
 		"  mac-camera-capture snap [flags]",
-		"  mac-camera-capture series <start|status|stop> [flags]",
+		"  mac-camera-capture series <start|snap|status|stop> [flags]",
 		"  mac-camera-capture version",
 		"  mac-camera-capture help",
 	}
@@ -136,6 +136,7 @@ func writeJSON(w io.Writer, v any) int {
 
 func writeError(w io.Writer, asJSON bool, err error) int {
 	code := cameracapture.ErrorCodeOf(err)
+	committed, committedSeq := cameracapture.CommittedInfoOf(err)
 	var writeErr error
 	if asJSON {
 		payload := map[string]any{
@@ -143,12 +144,18 @@ func writeError(w io.Writer, asJSON bool, err error) int {
 			"code":  code,
 			"error": err.Error(),
 		}
+		if committed {
+			payload["committed"] = true
+			payload["committed_seq"] = committedSeq
+		}
 		raw, mErr := json.Marshal(payload)
 		if mErr != nil {
 			writeErr = mErr
 		} else {
 			_, writeErr = w.Write(append(raw, '\n'))
 		}
+	} else if committed {
+		_, writeErr = fmt.Fprintf(w, "mac-camera-capture: %s (committed_seq=%d)\n", err.Error(), committedSeq)
 	} else {
 		_, writeErr = fmt.Fprintf(w, "mac-camera-capture: %s\n", err.Error())
 	}
@@ -167,7 +174,7 @@ func runDevices(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "devices takes no positional arguments", nil))
+		return writeError(stderr, *asJSON || wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "devices takes no positional arguments", nil))
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -223,7 +230,7 @@ func runSnap(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "snap takes no positional arguments", nil))
+		return writeError(stderr, *asJSON || wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "snap takes no positional arguments", nil))
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -247,11 +254,13 @@ func runSnap(args []string, stdout, stderr io.Writer) int {
 
 func runSeries(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return writeError(stderr, wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "series requires subcommand: start, status, or stop", nil))
+		return writeError(stderr, wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "series requires subcommand: start, snap, status, or stop", nil))
 	}
 	switch args[0] {
 	case "start":
 		return runSeriesStart(args[1:], stdout, stderr)
+	case "snap":
+		return runSeriesSnap(args[1:], stdout, stderr)
 	case "status":
 		return runSeriesStatus(args[1:], stdout, stderr)
 	case "stop":
@@ -265,10 +274,11 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("series start", flag.ContinueOnError)
 	var cfg cameracapture.SeriesConfig
 	bindCommonCaptureFlags(fs, &cfg.Capture)
-	fs.DurationVar(&cfg.Interval, "interval", cameracapture.DefaultInterval, "capture interval (>= 1s)")
+	fs.BoolVar(&cfg.Manual, "manual", false, "start manual-shot series with zero periodic capture timer (trigger shots via series snap)")
+	fs.DurationVar(&cfg.Interval, "interval", cameracapture.DefaultInterval, "capture interval (>= 1s; forbidden with --manual)")
 	fs.DurationVar(&cfg.Duration, "duration", cameracapture.DefaultDuration, "bounded series duration (0 < duration <= 24h)")
 	fs.Float64Var(&cfg.Diff.MinDiff, "min-diff", cameracapture.DefaultMinDiff, "required static diff threshold in [0.0, 1.0] (0 disables diff filtering)")
-	fs.DurationVar(&cfg.Diff.MaxSkipInterval, "max-skip-interval", cameracapture.DefaultMaxSkipInterval, "maximum interval without emitting when --min-diff > 0")
+	fs.DurationVar(&cfg.Diff.MaxSkipInterval, "max-skip-interval", cameracapture.DefaultMaxSkipInterval, "maximum interval without emitting when --min-diff > 0 (forbidden with --manual)")
 	fs.BoolVar(&cfg.Diff.DiffOverlay, "diff-overlay", false, "render sibling -diff.jpg highlighting changed 8x8 tiles (requires --min-diff > 0)")
 	fs.StringVar(&cfg.Hook.Path, "on-frame", "", "clean absolute path to frame event hook executable")
 	var hookArgs stringSliceFlag
@@ -279,19 +289,28 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series start takes no positional arguments", nil))
+		return writeError(stderr, *asJSON || wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "series start takes no positional arguments", nil))
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "min-diff" {
+		switch f.Name {
+		case "interval":
+			cfg.IntervalSet = true
+		case "min-diff":
 			cfg.Diff.MinDiffSet = true
-		}
-		if f.Name == "max-skip-interval" {
+		case "max-skip-interval":
 			cfg.Diff.MaxSkipIntervalSet = true
-		}
-		if f.Name == "hook-timeout" {
+		case "hook-timeout":
 			cfg.Hook.TimeoutSet = true
 		}
 	})
+	if cfg.Manual {
+		if !cfg.IntervalSet {
+			cfg.Interval = 0
+		}
+		if !cfg.Diff.MaxSkipIntervalSet {
+			cfg.Diff.MaxSkipInterval = 0
+		}
+	}
 	cfg.Hook.Args = []string(hookArgs)
 
 	ctx, cancel := signalContext()
@@ -314,6 +333,49 @@ func runSeriesStart(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runSeriesSnap(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("series snap", flag.ContinueOnError)
+	var cfg cameracapture.SeriesSnapConfig
+	fs.StringVar(&cfg.Name, "name", "", "canonical state subdir name")
+	fs.StringVar(&cfg.OutDir, "out-dir", "", "explicit canonical output directory")
+	fs.StringVar(&cfg.SeriesID, "series-id", "", "optional expected series_id")
+	fs.DurationVar(&cfg.Timeout, "timeout", cameracapture.DefaultSeriesSnapTimeout, "maximum wait for manual capture RPC")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if code := parseFlags(fs, args, stderr); code != 0 {
+		return code
+	}
+	if fs.NArg() > 0 {
+		return writeError(stderr, *asJSON || wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "series snap takes no positional arguments", nil))
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	rep, err := cameracapture.SnapSeries(ctx, cfg)
+	if err != nil {
+		return writeError(stderr, *asJSON, err)
+	}
+	if *asJSON {
+		return writeJSON(stdout, map[string]any{
+			"ok":        true,
+			"out_dir":   rep.OutDir,
+			"series_id": rep.SeriesID,
+			"latest":    rep.Latest,
+			"series":    rep.Series,
+		})
+	}
+	if _, err := fmt.Fprintf(stdout, "series_id: %s\nseq: %d\nchanged: %t\ndiff_score: %.6f\nfull: %s (%dx%d)\npreview: %s (%dx%d)\n",
+		rep.SeriesID, rep.Latest.Seq, rep.Latest.Changed, rep.Latest.DiffScore,
+		rep.Latest.FullPath, rep.Latest.Width, rep.Latest.Height,
+		rep.Latest.PreviewPath, rep.Latest.PreviewWidth, rep.Latest.PreviewHeight); err != nil {
+		return 1
+	}
+	if rep.Latest.DiffOverlayPath != "" {
+		if _, err := fmt.Fprintf(stdout, "diff_overlay: %s\n", rep.Latest.DiffOverlayPath); err != nil {
+			return 1
+		}
+	}
+	return 0
+}
+
 func runSeriesStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("series status", flag.ContinueOnError)
 	name := fs.String("name", "", "canonical state subdir name")
@@ -323,7 +385,7 @@ func runSeriesStatus(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series status takes no positional arguments", nil))
+		return writeError(stderr, *asJSON || wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "series status takes no positional arguments", nil))
 	}
 	rep, err := cameracapture.StatusSeries(*name, *outDir)
 	if err != nil {
@@ -363,7 +425,7 @@ func runSeriesStop(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return writeError(stderr, *asJSON, cameracapture.NewError(cameracapture.CodeInvalidArgs, "series stop takes no positional arguments", nil))
+		return writeError(stderr, *asJSON || wantsJSON(args), cameracapture.NewError(cameracapture.CodeInvalidArgs, "series stop takes no positional arguments", nil))
 	}
 	ctx, cancel := signalContext()
 	defer cancel()

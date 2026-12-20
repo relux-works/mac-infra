@@ -22,11 +22,12 @@ import (
 
 var provenTempPattern = regexp.MustCompile(`^\.(full|prev|diff|manifest)-[0-9a-f]{16}$`)
 
-// afterStageManifestForTest and nowForDeadlineCheckForTest are internal white-box
-// hooks used solely by unit tests to deterministically exercise pre-Renameat expiry
-// and cleanup fault paths without wall-clock races.
+// Test-only white-box fault/clock hooks (always nil in production binaries).
 var (
 	afterStageManifestForTest  func()
+	afterRenameLatestForTest   func(name string) error
+	beforePruneUnlinkForTest   func(name string) error
+	rollbackFailForTest        func() error
 	nowForDeadlineCheckForTest func() time.Time
 )
 
@@ -469,12 +470,23 @@ func (s *DirStore) ProbeLock() (held bool, err error) {
 	return false, nil
 }
 
-func (s *DirStore) HasControlSocket() bool {
+func (s *DirStore) ProbeControlSocket() (bool, error) {
 	var st unix.Stat_t
 	if err := unix.Fstatat(s.outFD, controlSockName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return false
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, NewError(CodeStorageError, "fstatat control.sock", err)
 	}
-	return st.Mode&unix.S_IFMT == unix.S_IFSOCK && st.Uid == uint32(os.Getuid()) && st.Mode&0o7777 == 0o600
+	if err := checkExactSocketCustody(st, controlSockName); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *DirStore) HasControlSocket() bool {
+	ok, err := s.ProbeControlSocket()
+	return err == nil && ok
 }
 
 func openOwnedSubdir(parentFD int, name string) (int, error) {
@@ -718,12 +730,21 @@ func validateLatestManifest(outDir string, m *LatestManifest) error {
 	return nil
 }
 
+func isValidSeriesMode(mode SeriesMode) bool {
+	switch mode {
+	case "", ModePeriodic, ModeManual:
+		return true
+	default:
+		return false
+	}
+}
+
 func validateSeriesManifest(m *SeriesManifest) error {
 	if m == nil {
 		return NewError(CodeStorageError, "nil series.json manifest", nil)
 	}
-	if m.Schema != SchemaSeries || !seriesIDPattern.MatchString(m.SeriesID) || !isValidSeriesState(m.State) {
-		return NewError(CodeStorageError, "series.json failed schema/identity/state validation", nil)
+	if m.Schema != SchemaSeries || !seriesIDPattern.MatchString(m.SeriesID) || !isValidSeriesState(m.State) || !isValidSeriesMode(m.Mode) {
+		return NewError(CodeStorageError, "series.json failed schema/identity/state/mode validation", nil)
 	}
 	return nil
 }
@@ -1149,6 +1170,11 @@ func (s *DirStore) writeAtomicJSONCommit(name string, v any, deadline time.Time)
 		return false, false, NewError(CodeStorageError, fmt.Sprintf("renameat %s", name), errors.Join(err, uErr))
 	}
 	// Visible replacement succeeded; track renamed=true even if outFD fsync fails.
+	if afterRenameLatestForTest != nil {
+		if fErr := afterRenameLatestForTest(name); fErr != nil {
+			return true, false, fErr
+		}
+	}
 	if err := unix.Fsync(s.outFD); err != nil {
 		return true, false, NewError(CodeStorageError, fmt.Sprintf("fsync out dir after %s", name), err)
 	}
@@ -1313,7 +1339,11 @@ func (s *DirStore) PlanAndPublishFramePair(
 			_, ud = unlinkIfExists(s.framesFD, diffName)
 		}
 		fsErr := unix.Fsync(s.framesFD)
-		rbErr := errors.Join(uf, up, ud, fsErr)
+		var injErr error
+		if rollbackFailForTest != nil {
+			injErr = rollbackFailForTest()
+		}
+		rbErr := errors.Join(uf, up, ud, fsErr, injErr)
 		if priorErr != nil && ErrorCodeOf(priorErr) != CodeCaptureTimeout {
 			// Preserve & prioritize prior storage failure joined with any rollback error.
 			return NewError(CodeStorageError, priorErr.Error(), errors.Join(priorErr, rbErr))
@@ -1370,6 +1400,11 @@ func (s *DirStore) PlanAndPublishFramePair(
 	// accounting only for completed deletions.
 	if len(plan.toDelete) > 0 {
 		for _, del := range plan.toDelete {
+			if beforePruneUnlinkForTest != nil {
+				if pErr := beforePruneUnlinkForTest(del.fullName); pErr != nil {
+					return out, pErr
+				}
+			}
 			r1, uErr := unlinkIfExists(s.framesFD, del.fullName)
 			if uErr != nil {
 				return out, uErr
