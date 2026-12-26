@@ -38,6 +38,7 @@ var reviewedNativeInputs = []string{
 	"internal/maccore/trust_acl_darwin.go",
 	"internal/maccore/vpn_core_acl_darwin.go",
 	"internal/security/firewallwatch/procpath_darwin.go",
+	"internal/security/netfilterctl/protect_acl_darwin.go",
 	"internal/toolsecret/native_darwin.go",
 	"internal/toolsecret/native_darwin.m",
 	"internal/toolsecret/testdata/fixture.m",
