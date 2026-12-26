@@ -4,6 +4,7 @@ package keyvault
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -407,25 +408,36 @@ func TestSecurityStoreDeleteMissingIsNotFound(t *testing.T) {
 	}
 }
 
-// Bridge records are framed by US/RS bytes with a hex point; a truncated
-// record is an error, an unreadable point yields an item without SPKI, the
-// tag bytes pass through verbatim, and a point containing framing bytes
-// survives because it is hex encoded.
+// Bridge records are framed by US/RS bytes with hex-encoded label, tag, and
+// point; a truncated record is an error, an unreadable point yields an item
+// without SPKI, and arbitrary control/framing bytes in labels or tags survive
+// without breaking parsing or forging records.
 func TestParseListRecords(t *testing.T) {
 	gx := "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
 	gy := "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
 	record := func(label, tag, status, point string) string {
-		return label + "\x1f" + tag + "\x1f" + status + "\x1f" + point + "\x1e"
+		return hex.EncodeToString([]byte(label)) + "\x1f" + hex.EncodeToString([]byte(tag)) + "\x1f" + status + "\x1f" + point + "\x1e"
 	}
-	items, err := parseListRecords([]byte(record(LabelPrefix+"a", `{"schema":2}`, "0", "04"+gx+gy) + record(LabelPrefix+"b", "", "-2", "")))
+	injectedTag := "{}\x1f-1\x1f\x1e" + LabelPrefix + "forged\x1f{\"schema\":2}\x1f0\x1f04" + gx + gy + "\x1e"
+	items, err := parseListRecords([]byte(
+		record(LabelPrefix+"a", `{"schema":2}`, "0", "04"+gx+gy) +
+			record(LabelPrefix+"b", "", "-2", "") +
+			record(LabelPrefix+"ctrl", injectedTag, "0", "04"+gx+gy),
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 2 || len(items[0].SPKI) != 91 || string(items[0].Tag) != `{"schema":2}` || len(items[1].SPKI) != 0 || len(items[1].Tag) != 0 {
+	if len(items) != 3 || len(items[0].SPKI) != 91 || string(items[0].Tag) != `{"schema":2}` || len(items[1].SPKI) != 0 || len(items[1].Tag) != 0 || items[2].Label != LabelPrefix+"ctrl" || string(items[2].Tag) != injectedTag {
 		t.Fatalf("items = %+v", items)
 	}
 	if _, err := parseListRecords([]byte("only\x1ftwo\x1e")); err == nil {
 		t.Fatal("truncated record accepted")
+	}
+	if _, err := parseListRecords([]byte("zz\x1f\x1f0\x1f04" + gx + gy + "\x1e")); err == nil {
+		t.Fatal("malformed label hex accepted")
+	}
+	if _, err := parseListRecords([]byte(hex.EncodeToString([]byte(LabelPrefix+"badtag")) + "\x1fzz\x1f0\x1f04" + gx + gy + "\x1e")); err == nil {
+		t.Fatal("malformed tag hex accepted")
 	}
 	if _, err := parseListRecords([]byte(record(LabelPrefix+"c", "", "0", "zz"))); err == nil {
 		t.Fatal("malformed hex accepted")
@@ -435,12 +447,29 @@ func TestParseListRecords(t *testing.T) {
 	}
 }
 
-// ACL records decode "auths|apps" entries: "*" is any application, an
-// empty application column is no application.
+// ACL records decode hex-encoded "auths|apps" entries: "*" is any application,
+// an empty application column is no application, and paths containing
+// delimiter bytes round-trip safely.
 func TestParseACLRecords(t *testing.T) {
-	entries := parseACLRecords([]byte("ACLAuthorizationEncrypt|*\x1eACLAuthorizationSign,ACLAuthorizationDecrypt|/a;/b\x1eACLAuthorizationChangeACL|\x1e"))
-	if len(entries) != 3 || !entries[0].AnyApplication || len(entries[1].Applications) != 2 || entries[1].Authorizations[1] != "ACLAuthorizationDecrypt" || entries[2].AnyApplication || len(entries[2].Applications) != 0 {
+	h := func(s string) string { return hex.EncodeToString([]byte(s)) }
+	raw := h("ACLAuthorizationEncrypt") + "|*\x1e" +
+		h("ACLAuthorizationSign") + "," + h("ACLAuthorizationDecrypt") + "|" + h("/a;b|c\x1ed") + ";" + h("/b") + "\x1e" +
+		h("ACLAuthorizationChangeACL") + "|\x1e"
+	entries, err := parseACLRecords([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 || !entries[0].AnyApplication || len(entries[1].Applications) != 2 || entries[1].Applications[0] != "/a;b|c\x1ed" || entries[1].Authorizations[1] != "ACLAuthorizationDecrypt" || entries[2].AnyApplication || len(entries[2].Applications) != 0 {
 		t.Fatalf("entries = %+v", entries)
+	}
+	if _, err := parseACLRecords([]byte("no-pipe\x1e")); err == nil {
+		t.Fatal("malformed ACL record without pipe accepted")
+	}
+	if _, err := parseACLRecords([]byte("zz|*\x1e")); err == nil {
+		t.Fatal("malformed ACL auth hex accepted")
+	}
+	if _, err := parseACLRecords([]byte(h("ACLAuthorizationSign") + "|zz\x1e")); err == nil {
+		t.Fatal("malformed ACL app hex accepted")
 	}
 }
 

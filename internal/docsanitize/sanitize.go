@@ -84,12 +84,15 @@ func Process(ctx context.Context, pathName string, options Options) (Result, err
 
 func SanitizeText(text, inputFormat string, customValues []string) (string, map[string]CategoryStats, []string) {
 	redactor := newRedactor()
-	text, structured := sanitizeTextWithRedactor(text, inputFormat, customValues, redactor)
-	warnings := make([]string, 0, 2)
+	text, structured, strippedControls := sanitizeTextWithRedactor(text, inputFormat, customValues, redactor)
+	warnings := make([]string, 0, 3)
 	if strings.EqualFold(inputFormat, "json") && !structured {
 		warnings = append(warnings, "JSON parsing failed; content was sanitized as plain text")
 	}
 	warnings = append(warnings, "heuristic redaction can miss uncommon identifiers or context-only personal data; review sanitized output before external disclosure")
+	if strippedControls {
+		warnings = append(warnings, "stripped terminal escape, control, bidi, or zero-width characters before redaction")
+	}
 	return text, redactor.statsSnapshot(), warnings
 }
 
@@ -120,25 +123,78 @@ func IsPlaceholder(value string) bool {
 	return placeholderPattern.MatchString(value)
 }
 
-func sanitizeTextWithRedactor(text, inputFormat string, customValues []string, redactor *redactor) (string, bool) {
+var (
+	ansiEscapePattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][^\x1b]*(?:\x1b\\)|\x1b[@-Z\\-_]|\x1b`)
+)
+
+func stripUnsafeControls(text string) (string, bool) {
+	stripped := false
+	if strings.ContainsRune(text, '\x1b') {
+		cleaned := ansiEscapePattern.ReplaceAllString(text, "")
+		if cleaned != text {
+			stripped = true
+			text = cleaned
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if isUnsafeSanitizeRune(r) {
+			stripped = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if !stripped {
+		return text, false
+	}
+	return b.String(), true
+}
+
+func isUnsafeSanitizeRune(r rune) bool {
+	if r == '\n' || r == '\t' {
+		return false
+	}
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	switch {
+	case r >= 0x202a && r <= 0x202e: // Bidi LRE/RLE/PDF/LRO/RLO
+		return true
+	case r >= 0x2066 && r <= 0x2069: // Bidi isolates LRI/RLI/FSI/PDI
+		return true
+	case r == 0x200e || r == 0x200f || r == 0x061c: // LRM/RLM/ALM
+		return true
+	case (r >= 0x200b && r <= 0x200d) || r == 0x2060 || r == 0xfeff || r == 0x00ad: // Zero-width / BOM / soft hyphen
+		return true
+	}
+	return false
+}
+
+func sanitizeTextWithRedactor(text, inputFormat string, customValues []string, redactor *redactor) (string, bool, bool) {
 	structuredOK := true
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	text = strings.ReplaceAll(text, "\u2028", "\n")
 	text = strings.ReplaceAll(text, "\u2029", "\n")
-	text = redactCustomValues(text, customValues, redactor)
+	var strippedControls bool
 	if strings.EqualFold(inputFormat, "json") {
-		redacted, ok := redactJSON(text, redactor)
-		if ok {
+		if redacted, ok, jsonStripped := redactJSON(text, customValues, redactor); ok {
 			text = redacted
+			strippedControls = jsonStripped
 		} else {
 			structuredOK = false
+			text, strippedControls = stripUnsafeControls(text)
+			text = redactCustomValues(text, customValues, redactor)
 		}
+	} else {
+		text, strippedControls = stripUnsafeControls(text)
+		text = redactCustomValues(text, customValues, redactor)
 	}
 	text = redactTSVTables(text, redactor)
 	text = redactMarkdownTables(text, redactor)
 	text = redactCommonPatterns(text, redactor)
-	return text, structuredOK
+	return text, structuredOK, strippedControls
 }
 
 func redactCommonPatterns(text string, redactor *redactor) string {
@@ -268,47 +324,94 @@ func redactCustomValues(text string, values []string, redactor *redactor) string
 	return text
 }
 
-func redactJSON(text string, redactor *redactor) (string, bool) {
+func redactJSON(text string, customValues []string, redactor *redactor) (string, bool, bool) {
 	decoder := json.NewDecoder(strings.NewReader(text))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return text, false
+		return text, false, false
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); err != io.EOF {
-		return text, false
+		return text, false, false
 	}
-	value = walkJSON(value, redactor)
+	stripped := false
+	value = walkJSON(value, customValues, redactor, &stripped)
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		return text, false
+		return text, false, false
 	}
-	return string(data) + "\n", true
+	return string(data) + "\n", true, stripped
 }
 
-func walkJSON(value any, redactor *redactor) any {
+func walkJSON(value any, customValues []string, redactor *redactor, stripped *bool) any {
 	switch typed := value.(type) {
 	case map[string]any:
-		for key, child := range typed {
-			if category := classifySensitiveHeader(key); category != "" {
-				typed[key] = redactJSONValue(category, child, redactor)
+		type keyEntry struct {
+			raw   string
+			clean string
+		}
+		entries := make([]keyEntry, 0, len(typed))
+		for rawKey := range typed {
+			cleanKey, keyStripped := stripUnsafeControls(rawKey)
+			if keyStripped {
+				*stripped = true
+			}
+			entries = append(entries, keyEntry{raw: rawKey, clean: cleanKey})
+		}
+		// Sort deterministically: canonical (unmodified) keys before keys that
+		// required control stripping, then lexicographically by raw key.
+		sort.Slice(entries, func(i, j int) bool {
+			iExact := entries[i].raw == entries[i].clean
+			jExact := entries[j].raw == entries[j].clean
+			if iExact != jExact {
+				return iExact
+			}
+			return entries[i].raw < entries[j].raw
+		})
+		reserved := make(map[string]struct{}, len(entries))
+		for _, e := range entries {
+			reserved[e.clean] = struct{}{}
+		}
+		cleanedMap := make(map[string]any, len(entries))
+		for _, e := range entries {
+			destKey := e.clean
+			if _, exists := cleanedMap[destKey]; exists {
+				for suffix := 2; ; suffix++ {
+					cand := fmt.Sprintf("%s_%d", e.clean, suffix)
+					if _, taken := cleanedMap[cand]; !taken {
+						if _, orig := reserved[cand]; !orig {
+							destKey = cand
+							break
+						}
+					}
+				}
+			}
+			child := typed[e.raw]
+			if category := classifySensitiveHeader(e.clean); category != "" {
+				cleanedMap[destKey] = redactJSONValue(category, child, redactor, stripped)
 				continue
 			}
-			typed[key] = walkJSON(child, redactor)
+			cleanedMap[destKey] = walkJSON(child, customValues, redactor, stripped)
 		}
-		return typed
+		return cleanedMap
 	case []any:
 		for index, child := range typed {
-			typed[index] = walkJSON(child, redactor)
+			typed[index] = walkJSON(child, customValues, redactor, stripped)
 		}
 		return typed
+	case string:
+		cleanVal, valStripped := stripUnsafeControls(typed)
+		if valStripped {
+			*stripped = true
+		}
+		return redactCustomValues(cleanVal, customValues, redactor)
 	default:
 		return value
 	}
 }
 
-func redactJSONValue(category string, value any, redactor *redactor) any {
+func redactJSONValue(category string, value any, redactor *redactor, stripped *bool) any {
 	if value == nil {
 		return nil
 	}
@@ -316,13 +419,23 @@ func redactJSONValue(category string, value any, redactor *redactor) any {
 	case []any:
 		result := make([]any, len(typed))
 		for index, child := range typed {
-			result[index] = redactJSONValue(category, child, redactor)
+			result[index] = redactJSONValue(category, child, redactor, stripped)
 		}
 		return result
+	case string:
+		cleanVal, valStripped := stripUnsafeControls(typed)
+		if valStripped {
+			*stripped = true
+		}
+		return redactor.replace(category, cleanVal)
 	default:
 		data, err := json.Marshal(value)
 		if err != nil {
-			return redactor.replace(category, fmt.Sprint(value))
+			cleanVal, valStripped := stripUnsafeControls(fmt.Sprint(value))
+			if valStripped {
+				*stripped = true
+			}
+			return redactor.replace(category, cleanVal)
 		}
 		return redactor.replace(category, string(data))
 	}
@@ -340,12 +453,10 @@ func redactTSVTables(text string, redactor *redactor) string {
 			continue
 		}
 		fields := strings.Split(line, "\t")
-		classified := classifyColumns(fields)
-		if len(classified) > 0 {
-			sensitiveColumns = classified
-			continue
-		}
 		if len(sensitiveColumns) == 0 {
+			if classified := classifyColumns(fields); len(classified) > 0 {
+				sensitiveColumns = classified
+			}
 			continue
 		}
 		for index, category := range sensitiveColumns {

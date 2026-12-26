@@ -154,19 +154,33 @@ cleanup:
     return result;
 }
 
-static void MacKeyVaultAppendField(CFMutableDataRef out, const void *bytes, CFIndex length, char terminator) {
-    if (bytes != NULL && length > 0) CFDataAppendBytes(out, (const UInt8 *)bytes, length);
-    CFDataAppendBytes(out, (const UInt8 *)&terminator, 1);
+static void MacKeyVaultAppendHex(CFMutableDataRef out, const void *bytes, CFIndex length, char terminator) {
+    static const char hex[] = "0123456789abcdef";
+    const unsigned char *p = (const unsigned char *)bytes;
+    if (p != NULL && length > 0) {
+        for (CFIndex b = 0; b < length; b++) {
+            char pair[2] = { hex[p[b] >> 4], hex[p[b] & 0x0f] };
+            CFDataAppendBytes(out, (const UInt8 *)pair, 2);
+        }
+    }
+    if (terminator != 0) {
+        CFDataAppendBytes(out, (const UInt8 *)&terminator, 1);
+    }
 }
 
-static void MacKeyVaultAppendString(CFMutableDataRef out, CFStringRef value, char terminator) {
+static void MacKeyVaultAppendHexString(CFMutableDataRef out, CFStringRef value, char terminator) {
     if (value == NULL) {
-        MacKeyVaultAppendField(out, NULL, 0, terminator);
+        MacKeyVaultAppendHex(out, NULL, 0, terminator);
         return;
     }
     CFDataRef data = CFStringCreateExternalRepresentation(kCFAllocatorDefault, value, kCFStringEncodingUTF8, 0);
-    MacKeyVaultAppendField(out, data ? CFDataGetBytePtr(data) : NULL, data ? CFDataGetLength(data) : 0, terminator);
+    MacKeyVaultAppendHex(out, data ? CFDataGetBytePtr(data) : NULL, data ? CFDataGetLength(data) : 0, terminator);
     if (data != NULL) CFRelease(data);
+}
+
+static void MacKeyVaultAppendField(CFMutableDataRef out, const void *bytes, CFIndex length, char terminator) {
+    if (bytes != NULL && length > 0) CFDataAppendBytes(out, (const UInt8 *)bytes, length);
+    CFDataAppendBytes(out, (const UInt8 *)&terminator, 1);
 }
 
 // Only attributes are read for keys outside `prefix`; SecKeyCopyPublicKey and
@@ -211,22 +225,17 @@ int MacKeyVaultList(const char *prefix, char **out, size_t *outLen) {
         unsigned char *point = NULL;
         size_t pointLen = 0;
         int pointResult = MacKeyVaultCopyPublicPoint((SecKeyRef)ref, &point, &pointLen);
-        MacKeyVaultAppendString(buffer, label, MacKeyVaultFieldSeparator);
+        MacKeyVaultAppendHexString(buffer, label, MacKeyVaultFieldSeparator);
         if (tag != NULL && CFGetTypeID(tag) == CFDataGetTypeID()) {
-            MacKeyVaultAppendField(buffer, CFDataGetBytePtr(tag), CFDataGetLength(tag), MacKeyVaultFieldSeparator);
+            MacKeyVaultAppendHex(buffer, CFDataGetBytePtr(tag), CFDataGetLength(tag), MacKeyVaultFieldSeparator);
         } else {
-            MacKeyVaultAppendField(buffer, NULL, 0, MacKeyVaultFieldSeparator);
+            MacKeyVaultAppendHex(buffer, NULL, 0, MacKeyVaultFieldSeparator);
         }
         char statusText[16];
         snprintf(statusText, sizeof(statusText), "%d", pointResult);
         MacKeyVaultAppendField(buffer, statusText, (CFIndex)strlen(statusText), MacKeyVaultFieldSeparator);
-        // Hex keeps the raw point bytes clear of the record framing.
-        static const char hex[] = "0123456789abcdef";
-        for (size_t b = 0; b < pointLen; b++) {
-            char pair[2] = { hex[point[b] >> 4], hex[point[b] & 0x0f] };
-            CFDataAppendBytes(buffer, (const UInt8 *)pair, 2);
-        }
-        MacKeyVaultAppendField(buffer, NULL, 0, MacKeyVaultRecordSeparator);
+        // Hex keeps label, tag, and point bytes strictly clear of record framing.
+        MacKeyVaultAppendHex(buffer, point, (CFIndex)pointLen, MacKeyVaultRecordSeparator);
         free(point);
     }
     CFRelease(matches);
@@ -426,11 +435,7 @@ int MacKeyVaultCopyACL(const char *label, char **out, size_t *outLen) {
             if (a > 0) MacKeyVaultAppendField(buffer, NULL, 0, ',');
             CFStringRef auth = CFArrayGetValueAtIndex(auths, a);
             if (CFGetTypeID(auth) == CFStringGetTypeID()) {
-                CFDataRef data = CFStringCreateExternalRepresentation(kCFAllocatorDefault, auth, kCFStringEncodingUTF8, 0);
-                if (data != NULL) {
-                    CFDataAppendBytes(buffer, CFDataGetBytePtr(data), CFDataGetLength(data));
-                    CFRelease(data);
-                }
+                MacKeyVaultAppendHexString(buffer, auth, 0);
             }
         }
         if (auths != NULL) CFRelease(auths);
@@ -458,7 +463,7 @@ int MacKeyVaultCopyACL(const char *label, char **out, size_t *outLen) {
                     CFIndex length = CFDataGetLength(path);
                     const UInt8 *bytes = CFDataGetBytePtr(path);
                     while (length > 0 && bytes[length - 1] == 0) length--;
-                    CFDataAppendBytes(buffer, bytes, length);
+                    MacKeyVaultAppendHex(buffer, bytes, length, 0);
                     CFRelease(path);
                 }
             }

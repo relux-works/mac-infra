@@ -181,9 +181,9 @@ func (s *Store) Split(since, asOf time.Time) DigestSplit {
 		case e.Label != "decide":
 		case e.Source == "nettop" && row.Reason == "policy_raw_ip":
 			split.addKnownFP(KnownFPNettopRawIP, row)
-		case e.Source == "alf" && (e.Verdict == "unknown" || e.Verdict == "allow"):
+		case isKnownFPALFUnknownOrAllow(e, row.Reason):
 			split.addKnownFP(KnownFPALFUnknownOrAllow, row)
-		case row.Reason == "knn" && e.RemoteClass == "loopback" && (appBase(e.App) == "ssh" || appBase(e.App) == "limactl"):
+		case isLoopbackSSHKNN(e, row.Reason):
 			split.addKnownFP(KnownFPLoopbackSSHKNN, row)
 		case isLinkLocalAppleUSBMuxKNN(e, row.Reason):
 			split.addKnownFP(KnownFPLinkLocalAppleUSBMuxKNN, row)
@@ -488,6 +488,83 @@ func isLoopbackSignedServiceKNN(e Event, reason string) bool {
 			return true
 		}
 		return isSafeCleanPath(e.Path) && strings.HasPrefix(e.Path, "/Applications/Antigravity.app/")
+	default:
+		return false
+	}
+}
+
+func isUntrustedSignerText(signer string) bool {
+	s := strings.ToLower(strings.TrimSpace(signer))
+	return strings.Contains(s, "unsigned") || strings.Contains(s, "ad-hoc") || strings.Contains(s, "no designated requirement")
+}
+
+func isUserWritableAppHint(app string) bool {
+	a := strings.ToLower(app)
+	return strings.HasPrefix(a, "/private/tmp") || strings.HasPrefix(a, "/tmp") ||
+		strings.Contains(a, "/downloads/") || strings.Contains(a, "/.") || strings.Contains(a, "application support/.")
+}
+
+func isAffirmativeTrustedSigner(signer string) bool {
+	s := strings.TrimSpace(signer)
+	if s == "" || isUntrustedSignerText(s) {
+		return false
+	}
+	return s == "Apple" || strings.HasPrefix(s, "Developer ID:") || strings.HasPrefix(s, "App Store")
+}
+
+func isTrustedLimaPath(p string) bool {
+	return isSafeCleanPath(p) && (p == "/opt/homebrew/bin/limactl" ||
+		strings.HasPrefix(p, "/opt/homebrew/Cellar/lima/") ||
+		p == "/usr/local/bin/limactl")
+}
+
+// isKnownFPALFUnknownOrAllow admits only routine ALF unknown/allow noise
+// (hard_non_allow on unknown, or knn on affirmatively trusted, non-user-path
+// allow) and NEVER swallows mandatory hard/policy security rules such as
+// hard_unsigned_inbound, hard_unverified_inbound, or policy_user_path.
+func isKnownFPALFUnknownOrAllow(e Event, reason string) bool {
+	if e.Source != "alf" {
+		return false
+	}
+	switch e.Verdict {
+	case "unknown":
+		return reason == "hard_non_allow" || reason == "knn"
+	case "allow":
+		if reason != "knn" {
+			return false
+		}
+		if !isAffirmativeTrustedSigner(e.Signer) || isUserWritableAppHint(e.App) {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// isLoopbackSSHKNN scopes loopback ssh/limactl kNN exemptions to observed
+// nettop loopback flows with affirmative verified signer and explicit trusted
+// path custody (never unsigned, missing-path, or user-path spoofs).
+func isLoopbackSSHKNN(e Event, reason string) bool {
+	if e.Source != "nettop" || e.Verdict != "observed" || reason != "knn" {
+		return false
+	}
+	if e.RemoteClass != "loopback" || !isLoopbackBucket(e.Bucket) {
+		return false
+	}
+	switch appBase(e.App) {
+	case "ssh":
+		return e.Signer == "Apple" && isSafeCleanPath(e.Path) && e.Path == "/usr/bin/ssh"
+	case "limactl":
+		if !isTrustedLimaPath(e.Path) {
+			return false
+		}
+		if isAffirmativeTrustedSigner(e.Signer) {
+			return true
+		}
+		// Homebrew arm64 limactl may carry an ad-hoc signature; permit ad-hoc
+		// strictly when e.Path is verified inside a trusted Homebrew/usr-local path.
+		return strings.EqualFold(strings.TrimSpace(e.Signer), "ad-hoc")
 	default:
 		return false
 	}

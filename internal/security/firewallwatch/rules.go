@@ -12,9 +12,11 @@ func Rules(it Item) (decision Decision, fired bool) {
 	}
 	signer := strings.ToLower(it.Signer)
 	// ALF only evaluates inbound acceptance, so its flows count as inbound even though
-	// the log line carries no direction (Kind stays "unknown").
+	// the log line carries no direction (Kind stays "unknown"). Netfilter emits
+	// Verdict "observed" for every flow, including inbound unsigned/ad-hoc connections.
 	inboundSide := it.Kind == "inbound" || it.Source == "alf"
-	if inboundSide && it.Verdict == "allow" && (strings.Contains(signer, "unsigned") || strings.Contains(signer, "ad-hoc") || strings.Contains(signer, "no designated requirement")) {
+	inboundAllowed := it.Verdict == "allow" || (it.Source == SourceNetfilter && it.Kind == "inbound" && it.Verdict == "observed")
+	if inboundSide && inboundAllowed && (strings.Contains(signer, "unsigned") || strings.Contains(signer, "ad-hoc") || strings.Contains(signer, "no designated requirement")) {
 		return Decision{Label: "decide", Reason: "hard_unsigned_inbound"}, true
 	}
 	if it.Source == "alf" && it.Verdict == "allow" && (signer == "unknown" || signer == "") {

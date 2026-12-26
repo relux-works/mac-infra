@@ -1,10 +1,7 @@
 package firewallwatch
 
 import (
-	"encoding/csv"
 	"encoding/json"
-	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -167,43 +164,150 @@ func endpoint(s string) (string, int, bool) {
 	return host, n, true
 }
 
+func stripNettopProto(s string) (string, bool) {
+	for _, p := range []string{"tcp4 ", "tcp6 ", "udp4 ", "udp6 "} {
+		if rest, ok := strings.CutPrefix(s, p); ok {
+			return strings.TrimSpace(rest), true
+		}
+	}
+	return s, false
+}
+
+func isNettopConnectionField(s string) bool {
+	rest, hasProto := stripNettopProto(s)
+	parts := strings.Split(rest, "<->")
+	if len(parts) != 2 {
+		parts = strings.Split(rest, "->")
+	}
+	if len(parts) != 2 {
+		return false
+	}
+	lHost, _, lOK := endpoint(parts[0])
+	if !lOK {
+		return false
+	}
+	if _, _, lIP := BucketIP(lHost); !lIP {
+		return false
+	}
+	if hasProto {
+		return true
+	}
+	rHost, _, rOK := endpoint(parts[1])
+	if !rOK {
+		return false
+	}
+	_, _, rIP := BucketIP(rHost)
+	return rIP
+}
+
+// splitRightCSVColumns peels trailingCols comma-separated columns off the right
+// end of line, preserving any unquoted commas or quotes inside column 0 (such
+// as raw macOS process names in nettop output).
+func splitRightCSVColumns(line string, trailingCols int) (first string, tail []string, ok bool) {
+	if trailingCols < 1 {
+		return "", nil, false
+	}
+	tail = make([]string, trailingCols)
+	rem := line
+	for i := trailingCols - 1; i >= 0; i-- {
+		idx := strings.LastIndexByte(rem, ',')
+		if idx < 0 {
+			return "", nil, false
+		}
+		tail[i] = strings.TrimSpace(rem[idx+1:])
+		rem = rem[:idx]
+	}
+	return strings.TrimSpace(rem), tail, true
+}
+
+func unquoteNettopFirst(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func isNettopHeaderColName(s string) bool {
+	if s == "" {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// parseNettopHeader validates the initial CSV header line emitted by
+// `nettop -L 1 -n -x -J bytes_out` (column 0 must be "" or "time", every
+// header cell must be empty or an ASCII column identifier, and "bytes_out"
+// must appear exactly once in columns 1..N).
+func parseNettopHeader(line string) (trailingCols, byteTailIdx int, ok bool) {
+	cols := strings.Split(line, ",")
+	if len(cols) < 2 {
+		return 0, -1, false
+	}
+	col0 := strings.TrimSpace(cols[0])
+	if col0 != "" && col0 != "time" {
+		return 0, -1, false
+	}
+	byteTailIdx = -1
+	for i := 1; i < len(cols); i++ {
+		name := strings.TrimSpace(cols[i])
+		if !isNettopHeaderColName(name) {
+			return 0, -1, false
+		}
+		if name == "bytes_out" {
+			if byteTailIdx >= 0 {
+				return 0, -1, false
+			}
+			byteTailIdx = i - 1
+		}
+	}
+	if byteTailIdx < 0 {
+		return 0, -1, false
+	}
+	return len(cols) - 1, byteTailIdx, true
+}
+
 // ParseNettop accepts numeric CSV connection rows, never process totals or DNS
 // names. Positive bytes_out establishes outbound traffic, not SYN direction.
+// Parsing is line-oriented and right-anchored so unquoted quotes, commas,
+// ",bytes_out,", or "->" inside local process names cannot abort parsing,
+// hijack byteColumn, or attribute traffic to a preceding process.
 func ParseNettop(text string) (items []Item, unrecognized uint64) {
-	r := csv.NewReader(strings.NewReader(text))
-	r.FieldsPerRecord = -1
-	r.TrimLeadingSpace = true
 	app, procName, pid := "", "", 0
-	byteColumn := -1
-	for {
-		row, e := r.Read()
-		if e != nil {
-			if !errors.Is(e, io.EOF) {
+	headerSeen := false
+	trailingCols := 0
+	byteTailIdx := -1
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if !headerSeen {
+			var ok bool
+			trailingCols, byteTailIdx, ok = parseNettopHeader(line)
+			if !ok {
 				unrecognized++
+				return
 			}
-			break
-		}
-		if len(row) == 0 {
+			headerSeen = true
 			continue
 		}
-		first := strings.TrimSpace(row[0])
-		header := false
-		for i, c := range row {
-			if strings.TrimSpace(c) == "bytes_out" {
-				byteColumn = i
-				header = true
-			}
-		}
-		if header {
+		firstRaw, tail, ok := splitRightCSVColumns(line, trailingCols)
+		if !ok || firstRaw == "" {
+			unrecognized++
+			app, procName, pid = "", "", 0
 			continue
 		}
-		if first == "" {
-			continue
-		}
-		if !strings.Contains(first, "<->") && !strings.Contains(first, "->") {
-			if i := strings.LastIndex(first, "."); i > 0 {
-				if n, e := strconv.Atoi(first[i+1:]); e == nil {
-					app, procName, pid = Sanitize(first[:i]), first[:i], n
+		first := unquoteNettopFirst(firstRaw)
+		if !isNettopConnectionField(first) {
+			if i := strings.LastIndex(firstRaw, "."); i > 0 {
+				if n, e := strconv.Atoi(firstRaw[i+1:]); e == nil && n > 0 {
+					app, procName, pid = Sanitize(firstRaw[:i]), firstRaw[:i], n
 					continue
 				}
 			}
@@ -211,7 +315,7 @@ func ParseNettop(text string) (items []Item, unrecognized uint64) {
 			app, procName, pid = "", "", 0
 			continue
 		}
-		if app == "" || byteColumn < 0 || byteColumn >= len(row) {
+		if app == "" || byteTailIdx < 0 || byteTailIdx >= len(tail) {
 			unrecognized++
 			continue
 		}
@@ -233,7 +337,7 @@ func ParseNettop(text string) (items []Item, unrecognized uint64) {
 			unrecognized++
 			continue
 		}
-		b, e := strconv.ParseUint(strings.TrimSpace(row[byteColumn]), 10, 64)
+		b, e := strconv.ParseUint(tail[byteTailIdx], 10, 64)
 		if e != nil {
 			unrecognized++
 			continue

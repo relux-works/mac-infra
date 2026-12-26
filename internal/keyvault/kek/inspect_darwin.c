@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include "inspect_darwin.h"
 
@@ -57,8 +58,25 @@ static int KekDescribe(SecStaticCodeRef code, KekCode *out) {
     }
     CFDictionaryRef entitlements = CFDictionaryGetValue(info, kSecCodeInfoEntitlementsDict);
     if (entitlements != NULL && CFGetTypeID(entitlements) == CFDictionaryGetTypeID()) {
-        CFTypeRef allow = CFDictionaryGetValue(entitlements, CFSTR("com.apple.security.get-task-allow"));
-        out->getTaskAllow = allow != NULL && allow != kCFBooleanFalse;
+        // Presence of any debugging or injection entitlement disqualifies the
+        // binary from hardened-runtime KEK custody, even if set to false.
+        static const CFStringRef forbiddenEntitlements[] = {
+            CFSTR("com.apple.security.get-task-allow"),
+            CFSTR("get-task-allow"),
+            CFSTR("com.apple.security.cs.allow-dyld-environment-variables"),
+            CFSTR("com.apple.security.cs.disable-library-validation"),
+            CFSTR("com.apple.security.cs.allow-unsigned-executable-memory"),
+            CFSTR("com.apple.security.cs.debugger"),
+        };
+        for (size_t i = 0; i < sizeof(forbiddenEntitlements) / sizeof(forbiddenEntitlements[0]); i++) {
+            if (CFDictionaryContainsKey(entitlements, forbiddenEntitlements[i])) {
+                if (i <= 1) {
+                    out->getTaskAllow = 1;
+                } else {
+                    out->unsafeEntitlement = 1;
+                }
+            }
+        }
     }
     CFRelease(info);
     return 0;
@@ -69,6 +87,11 @@ int KekInspectPeer(int fd, KekCode *out) {
     audit_token_t token;
     socklen_t len = sizeof(token);
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len) != 0 || len != sizeof(token)) return -1;
+    uid_t euid = audit_token_to_euid(token);
+    uid_t ruid = audit_token_to_ruid(token);
+    if (euid != geteuid() || ruid != getuid()) return (int)errSecAuthFailed;
+    out->uid = (unsigned int)euid;
+    out->uidSet = 1;
     CFDataRef tokenData = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)&token, sizeof(token));
     const void *keys[] = {kSecGuestAttributeAudit};
     const void *values[] = {tokenData};

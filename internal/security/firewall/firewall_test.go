@@ -330,7 +330,7 @@ func TestBundleIDAliasMatchesExistingEntry(t *testing.T) {
 // Claim: missing paths and symlinks are refused during planning; a real
 // directory at the same place is accepted (positive control).
 func TestPlanRefusesMissingAndSymlinkPaths(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	real := filepath.Join(dir, "Real.app")
 	link := filepath.Join(dir, "Link.app")
 	if err := os.Mkdir(real, 0o755); err != nil {
@@ -537,7 +537,7 @@ func TestComparableHasNoDelimiterCollision(t *testing.T) {
 // blocking the unpadded executable still plans that block instead of
 // reporting no_change.
 func TestPaddedTwinEntryDoesNotSatisfyConfig(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	server := filepath.Join(dir, "server")
 	for _, path := range []string{server, server + " "} {
 		if err := os.WriteFile(path, []byte("x"), 0o755); err != nil {

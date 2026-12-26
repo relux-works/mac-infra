@@ -136,3 +136,55 @@ private func posixOK(_ result: Int32) throws {
         else { #expect(loaded == nil) }
     }
 }
+
+@Test private func protectListRejectsTraversalRelativeDirSpecialBitsAndWriteACL() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("protect-list-acl-\(UUID().uuidString)")
+    try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: root) }
+    let safeDir = root.appendingPathComponent("safe")
+    let file = safeDir.appendingPathComponent("protect.json")
+    try fm.createDirectory(at: safeDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+    try Data(fileJSON.utf8).write(to: file)
+    try posixOK(chmod(file.path, 0o644))
+    try fm.createSymbolicLink(at: root.appendingPathComponent("sym"), withDestinationURL: safeDir)
+    let uid = getuid()
+
+    // Unclean symlink traversal and relative paths MUST be refused before walking.
+    #expect(throws: Error.self) {
+        _ = try ProtectList.load(path: "/sym/../safe/protect.json", expectedOwnerUID: uid, rootDirectory: root.path)
+    }
+    #expect(throws: Error.self) {
+        _ = try ProtectList.load(path: "safe/protect.json", expectedOwnerUID: uid, rootDirectory: root.path)
+    }
+
+    // Sticky bit on ancestor directory MUST be refused.
+    try posixOK(chmod(safeDir.path, 0o1755))
+    #expect(throws: Error.self) {
+        _ = try ProtectList.load(path: "/safe/protect.json", expectedOwnerUID: uid, rootDirectory: root.path)
+    }
+    try posixOK(chmod(safeDir.path, 0o755))
+
+    // Darwin extended write ACL on leaf file and directory MUST be refused.
+    func runChmod(_ args: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        p.arguments = args
+        try p.run()
+        p.waitUntilExit()
+        #expect(p.terminationStatus == 0)
+    }
+    try runChmod(["+a", "everyone allow write", file.path])
+    defer { try? runChmod(["-N", file.path]) }
+    #expect(throws: Error.self) {
+        _ = try ProtectList.load(path: "/safe/protect.json", expectedOwnerUID: uid, rootDirectory: root.path)
+    }
+    try runChmod(["-N", file.path])
+
+    try runChmod(["+a", "everyone allow add_file", safeDir.path])
+    defer { try? runChmod(["-N", safeDir.path]) }
+    #expect(throws: Error.self) {
+        _ = try ProtectList.load(path: "/safe/protect.json", expectedOwnerUID: uid, rootDirectory: root.path)
+    }
+    try runChmod(["-N", safeDir.path])
+}

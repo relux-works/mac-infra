@@ -126,3 +126,23 @@ private func facts(_ app: String, _ host: String?, _ port: Int = 443, ip: String
     }
     #expect(e.registry.count == 3 && e.registry.evicted == 2 && e.registry.item(id: "f0") == nil && e.registry.item(id: "f4") != nil)
 }
+
+@Test func normalizationCleanPathAndMinBlockDurationParity() {
+    // Trailing FQDN dots and unclean/case-variant paths remain protected.
+    #expect(protect.protects(facts("/usr/bin/curl", "matrix.relux.works.")) != nil)
+    #expect(protect.protects(facts("/opt/homebrew/Cellar/sing-box/../sing-box/1.13.3/bin/sing-box", "x.example")) != nil)
+    #expect(protect.protects(facts("/OPT/HOMEBREW/Cellar/sing-box/1.13.3/bin/sing-box", "x.example")) != nil)
+
+    // Target.matches shares trailing-dot host and case-folded clean path normalization.
+    let target = Target(app: "/tmp/Evil", host: "Bad.Example.", port: nil)
+    #expect(target.matches(facts("/tmp/evil", "bad.example.")))
+    #expect(target.matches(facts("/tmp/evil", "BAD.EXAMPLE")))
+
+    // Unclean absolute target path and sub-second duration are refused.
+    var e = Engine<String>(capacity: 16, protect: protect)
+    let unclean = e.handle(ControlRequest(op: .block, target: Target(app: "/opt/../tmp/evil", host: nil, port: nil), durationSeconds: 60, actor: "a"), now: now) { _ in }
+    #expect(!unclean.ok)
+    let subSecond = e.handle(ControlRequest(op: .block, target: Target(app: "/tmp/evil", host: nil, port: nil), durationSeconds: 0.1, actor: "a"), now: now) { _ in }
+    #expect(!subSecond.ok)
+    #expect(e.rules.rules.isEmpty)
+}

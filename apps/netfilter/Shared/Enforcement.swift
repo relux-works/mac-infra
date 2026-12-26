@@ -94,13 +94,41 @@ public struct ProtectList: Equatable, Sendable {
         return ProtectList(entries: file.entries)
     }
 
+    internal static func normalizeHost(_ h: String) -> String {
+        var s = h.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while s.hasSuffix(".") { s.removeLast() }
+        return s
+    }
+
+    internal static func cleanAbsPath(_ p: String) -> String {
+        guard p.hasPrefix("/") else { return p }
+        return (p as NSString).standardizingPath
+    }
+
+    internal static func isCleanAbsPath(_ p: String) -> Bool {
+        guard p.hasPrefix("/") else { return true }
+        if p == "/" { return true }
+        if p.hasSuffix("/") { return false }
+        let parts = p.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        return !parts.isEmpty && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
     /// The reason a flow is protected, or nil.
     public func protects(_ f: FlowFacts) -> String? {
+        let host = f.hostname.map(Self.normalizeHost)
+        let cleanApp = f.appPath.map(Self.cleanAbsPath)
         for e in entries {
-            if let p = e.appPath, f.appPath == p { return e.reason }
-            if let p = e.appPathPrefix, let path = f.appPath, path.hasPrefix(p) { return e.reason }
+            if let p = e.appPath, let app = cleanApp, app.lowercased() == Self.cleanAbsPath(p).lowercased() { return e.reason }
+            if let p = e.appPathPrefix, let app = cleanApp {
+                var normPrefix = Self.cleanAbsPath(p)
+                if p.hasSuffix("/"), normPrefix != "/" { normPrefix += "/" }
+                if app.lowercased().hasPrefix(normPrefix.lowercased()) { return e.reason }
+            }
             if let s = e.signingID, f.signingID == s { return e.reason }
-            if let h = e.hostSuffix?.lowercased(), let name = f.hostname, name == h || name.hasSuffix("." + h) { return e.reason }
+            if let rawH = e.hostSuffix, let name = host, !name.isEmpty {
+                let h = Self.normalizeHost(rawH)
+                if !h.isEmpty && (name == h || name.hasSuffix("." + h)) { return e.reason }
+            }
         }
         return nil
     }
@@ -115,19 +143,36 @@ public struct Target: Codable, Equatable, Sendable {
 
     public init(app: String?, host: String?, port: Int?) {
         self.app = app
-        self.host = host?.lowercased()
+        self.host = host.map(ProtectList.normalizeHost)
         self.port = port
     }
 
     public func validate() throws {
-        guard (app?.isEmpty == false) || (host?.isEmpty == false) else { throw EnforcementError.invalidTarget("needs app or host") }
+        let normHost = host.map(ProtectList.normalizeHost)
+        guard (app?.isEmpty == false) || (normHost?.isEmpty == false) else { throw EnforcementError.invalidTarget("needs app or host") }
         if let port, !(1...65535).contains(port) { throw EnforcementError.invalidTarget("port out of range") }
-        if (app?.count ?? 0) > 1024 || (host?.count ?? 0) > 253 { throw EnforcementError.invalidTarget("too long") }
+        if (app?.count ?? 0) > 1024 || (normHost?.count ?? 0) > 253 { throw EnforcementError.invalidTarget("too long") }
+        if let app, app.hasPrefix("/"), !ProtectList.isCleanAbsPath(app) {
+            throw EnforcementError.invalidTarget("target app path must be clean")
+        }
     }
 
     public func matches(_ f: FlowFacts) -> Bool {
-        if let app, f.appPath != app && f.signingID != app { return false }
-        if let host, f.hostname != host && f.remoteIP != host { return false }
+        if let app {
+            let appMatched: Bool
+            if app.hasPrefix("/") {
+                appMatched = f.appPath.map { ProtectList.cleanAbsPath($0).lowercased() == ProtectList.cleanAbsPath(app).lowercased() } ?? false
+            } else {
+                appMatched = f.appPath == app || f.signingID == app
+            }
+            if !appMatched { return false }
+        }
+        if let host {
+            let normTarget = ProtectList.normalizeHost(host)
+            let normFlowHost = f.hostname.map(ProtectList.normalizeHost)
+            let normFlowIP = f.remoteIP.map(ProtectList.normalizeHost)
+            if normFlowHost != normTarget && normFlowIP != normTarget { return false }
+        }
         if let port, f.remotePort != port { return false }
         return true
     }
@@ -135,8 +180,9 @@ public struct Target: Codable, Equatable, Sendable {
     /// Facts that stand for the target itself, to check it against the
     /// protect-list before any rule exists.
     func asFacts() -> FlowFacts {
-        let isIP = host.map { IPv4Address($0) != nil || $0.contains(":") } ?? false
-        return FlowFacts(appPath: app, signingID: app, hostname: isIP ? nil : host, remoteIP: isIP ? host : nil, remotePort: port)
+        let normHost = host.map(ProtectList.normalizeHost)
+        let isIP = normHost.map { IPv4Address($0) != nil || $0.contains(":") } ?? false
+        return FlowFacts(appPath: app, signingID: app, hostname: isIP ? nil : normHost, remoteIP: isIP ? normHost : nil, remotePort: port)
     }
 }
 
@@ -154,7 +200,8 @@ public struct BlockRule: Codable, Equatable, Sendable {
     public var expiry: Date
 }
 
-/// Upper bound of one block; longer blocks need a new decision.
+/// Lower and upper bounds of one block; longer blocks need a new decision.
+public let minBlockDuration: TimeInterval = 1
 public let maxBlockDuration: TimeInterval = 24 * 3600
 
 /// In-memory block rules. They never persist: an extension restart clears them.
@@ -165,10 +212,11 @@ public struct RuleSet: Sendable {
 
     public mutating func add(_ target: Target, duration: TimeInterval, now: Date, protect: ProtectList?, id: String = UUID().uuidString) throws -> BlockRule {
         guard let protect else { throw EnforcementError.noProtectList }
-        try target.validate()
-        guard duration > 0, duration <= maxBlockDuration else { throw EnforcementError.invalidTarget("duration must be in (0, 24h]") }
-        if let why = protect.protects(target.asFacts()) { throw EnforcementError.protected(why) }
-        let rule = BlockRule(id: id, target: target, expiry: now.addingTimeInterval(duration))
+        let normalizedTarget = Target(app: target.app, host: target.host, port: target.port)
+        try normalizedTarget.validate()
+        guard duration >= minBlockDuration, duration <= maxBlockDuration else { throw EnforcementError.invalidTarget("duration must be in [1s, 24h]") }
+        if let why = protect.protects(normalizedTarget.asFacts()) { throw EnforcementError.protected(why) }
+        let rule = BlockRule(id: id, target: normalizedTarget, expiry: now.addingTimeInterval(duration))
         rules.append(rule)
         return rule
     }

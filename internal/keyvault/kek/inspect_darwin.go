@@ -34,6 +34,9 @@ func identity(c C.KekCode) CodeIdentity {
 		Runtime:           c.flags&flagRuntime != 0,
 		LibraryValidation: c.flags&flagLibraryValidation != 0,
 		GetTaskAllow:      c.getTaskAllow != 0,
+		UnsafeEntitlement: c.unsafeEntitlement != 0,
+		UID:               uint32(c.uid),
+		UIDSet:            c.uidSet != 0,
 	}
 }
 

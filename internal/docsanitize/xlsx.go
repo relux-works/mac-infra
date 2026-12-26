@@ -68,7 +68,27 @@ type xlsxSheet struct {
 	Path string
 }
 
+const (
+	// Excel's maximum worksheet column index is XFD (16384 columns, 0-based 16383).
+	maxXLSXColumns = 16384
+	// Hard ceiling on cumulative decompressed XML bytes across one XLSX package.
+	maxXLSXDecompressedCap int64 = 64 << 20
+)
+
+func xlsxDecompressionBudget(limit int64) int64 {
+	if limit <= 0 {
+		return 0
+	}
+	if limit > maxXLSXDecompressedCap/8 {
+		return maxXLSXDecompressedCap
+	}
+	return limit * 8
+}
+
 func extractXLSX(pathName string, limit int64) (string, []string, error) {
+	if limit <= 0 {
+		return "", nil, fmt.Errorf("invalid XLSX extraction limit %d", limit)
+	}
 	archive, err := zip.OpenReader(pathName)
 	if err != nil {
 		return "", nil, fmt.Errorf("open XLSX package: %w", err)
@@ -80,11 +100,12 @@ func extractXLSX(pathName string, limit int64) (string, []string, error) {
 		files[path.Clean(strings.TrimPrefix(file.Name, "/"))] = file
 	}
 
-	sharedStrings, err := readSharedStrings(files["xl/sharedStrings.xml"], limit)
+	remainingDecompressed := xlsxDecompressionBudget(limit)
+	sharedStrings, err := readSharedStrings(files["xl/sharedStrings.xml"], limit, &remainingDecompressed)
 	if err != nil {
 		return "", nil, err
 	}
-	sheets, warnings, err := readWorkbookSheets(files, limit)
+	sheets, warnings, err := readWorkbookSheets(files, limit, &remainingDecompressed)
 	if err != nil {
 		return "", nil, err
 	}
@@ -108,18 +129,18 @@ func extractXLSX(pathName string, limit int64) (string, []string, error) {
 		if err := builder.writeString("# Sheet: " + name + "\n"); err != nil {
 			return "", nil, err
 		}
-		if err := appendWorksheet(builder, file, sharedStrings); err != nil {
+		if err := appendWorksheet(builder, file, sharedStrings, &remainingDecompressed); err != nil {
 			return "", nil, fmt.Errorf("extract worksheet %d: %w", index+1, err)
 		}
 	}
 	return builder.String(), warnings, nil
 }
 
-func readSharedStrings(file *zip.File, limit int64) ([]string, error) {
+func readSharedStrings(file *zip.File, limit int64, budget *int64) ([]string, error) {
 	if file == nil {
 		return nil, nil
 	}
-	data, err := readZipEntry(file, limit)
+	data, err := readZipEntry(file, limit, budget)
 	if err != nil {
 		return nil, fmt.Errorf("read XLSX shared strings: %w", err)
 	}
@@ -134,17 +155,17 @@ func readSharedStrings(file *zip.File, limit int64) ([]string, error) {
 	return values, nil
 }
 
-func readWorkbookSheets(files map[string]*zip.File, limit int64) ([]xlsxSheet, []string, error) {
+func readWorkbookSheets(files map[string]*zip.File, limit int64, budget *int64) ([]xlsxSheet, []string, error) {
 	workbookFile := files["xl/workbook.xml"]
 	relationshipsFile := files["xl/_rels/workbook.xml.rels"]
 	if workbookFile == nil || relationshipsFile == nil {
 		return fallbackWorksheetList(files), []string{"workbook metadata was incomplete; fallback worksheet names were used"}, nil
 	}
-	workbookData, err := readZipEntry(workbookFile, limit)
+	workbookData, err := readZipEntry(workbookFile, limit, budget)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read XLSX workbook: %w", err)
 	}
-	relationshipData, err := readZipEntry(relationshipsFile, limit)
+	relationshipData, err := readZipEntry(relationshipsFile, limit, budget)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read XLSX relationships: %w", err)
 	}
@@ -196,13 +217,17 @@ func fallbackWorksheetList(files map[string]*zip.File) []xlsxSheet {
 	return result
 }
 
-func appendWorksheet(builder *boundedStringBuilder, file *zip.File, sharedStrings []string) error {
+func appendWorksheet(builder *boundedStringBuilder, file *zip.File, sharedStrings []string, budget *int64) error {
+	if *budget < 0 || file.UncompressedSize64 > uint64(*budget) {
+		return fmt.Errorf("uncompressed worksheet exceeds decompression budget")
+	}
 	reader, err := file.Open()
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
-	decoder := xml.NewDecoder(reader)
+	bounded := &budgetReader{r: reader, remaining: budget}
+	decoder := xml.NewDecoder(bounded)
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
@@ -221,9 +246,15 @@ func appendWorksheet(builder *boundedStringBuilder, file *zip.File, sharedString
 		}
 		values := make([]string, 0, len(row.Cells))
 		for _, cell := range row.Cells {
-			column := spreadsheetColumn(cell.Reference)
+			column, err := spreadsheetColumn(cell.Reference)
+			if err != nil {
+				return err
+			}
 			if column < 0 {
 				column = len(values)
+			}
+			if column >= maxXLSXColumns || int64(column) > builder.limit {
+				return fmt.Errorf("worksheet column index %d exceeds limit", column)
 			}
 			for len(values) <= column {
 				values = append(values, "")
@@ -269,44 +300,86 @@ func spreadsheetCellValue(cell worksheetCell, sharedStrings []string) string {
 	return value
 }
 
-func spreadsheetColumn(reference string) int {
+func spreadsheetColumn(reference string) (int, error) {
 	column := 0
-	found := false
+	letters := 0
 	for _, character := range reference {
 		if character >= 'A' && character <= 'Z' {
+			letters++
+			if letters > 3 {
+				return -1, fmt.Errorf("worksheet column reference %q exceeds max columns", reference)
+			}
 			column = column*26 + int(character-'A'+1)
-			found = true
 			continue
 		}
 		if character >= 'a' && character <= 'z' {
+			letters++
+			if letters > 3 {
+				return -1, fmt.Errorf("worksheet column reference %q exceeds max columns", reference)
+			}
 			column = column*26 + int(character-'a'+1)
-			found = true
 			continue
 		}
 		break
 	}
-	if !found {
-		return -1
+	if letters == 0 {
+		return -1, nil
 	}
-	return column - 1
+	if column <= 0 || column > maxXLSXColumns {
+		return -1, fmt.Errorf("worksheet column reference %q exceeds max columns (%d)", reference, maxXLSXColumns)
+	}
+	return column - 1, nil
 }
 
-func readZipEntry(file *zip.File, limit int64) ([]byte, error) {
-	if int64(file.UncompressedSize64) > limit {
-		return nil, fmt.Errorf("uncompressed entry exceeds %d bytes", limit)
+type budgetReader struct {
+	r         io.Reader
+	remaining *int64
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	if *b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("uncompressed worksheet exceeds decompression budget")
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > *b.remaining {
+		p = p[:*b.remaining]
+	}
+	n, err := b.r.Read(p)
+	*b.remaining -= int64(n)
+	return n, err
+}
+
+func readZipEntry(file *zip.File, limit int64, budget *int64) ([]byte, error) {
+	if limit <= 0 || *budget < 0 {
+		return nil, fmt.Errorf("uncompressed entry exceeds decompression budget")
+	}
+	capLimit := limit
+	if *budget < capLimit {
+		capLimit = *budget
+	}
+	if file.UncompressedSize64 > uint64(capLimit) {
+		return nil, fmt.Errorf("uncompressed entry exceeds %d bytes", capLimit)
 	}
 	reader, err := file.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
-	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	data, err := io.ReadAll(io.LimitReader(reader, capLimit+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("uncompressed entry exceeds %d bytes", limit)
+	if int64(len(data)) > capLimit {
+		return nil, fmt.Errorf("uncompressed entry exceeds %d bytes", capLimit)
 	}
+	*budget -= int64(len(data))
 	return data, nil
 }
 

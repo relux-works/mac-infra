@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -36,8 +37,15 @@ type CodeIdentity struct {
 	// and library-validation flags.
 	Runtime           bool
 	LibraryValidation bool
-	// GetTaskAllow is the com.apple.security.get-task-allow entitlement.
+	// GetTaskAllow is the com.apple.security.get-task-allow / get-task-allow entitlement.
 	GetTaskAllow bool
+	// UnsafeEntitlement is true when any forbidden debugging or library-injection
+	// entitlement is present on the binary.
+	UnsafeEntitlement bool
+	// UID and UIDSet carry the peer's kernel audit-token effective UID when
+	// inspecting a Unix socket peer.
+	UID    uint32
+	UIDSet bool
 }
 
 // Problem names why code may not be bound or served, or "" when it may.
@@ -55,6 +63,10 @@ func (c CodeIdentity) Problem() string {
 		return "it is not signed with library validation"
 	case c.GetTaskAllow:
 		return "it carries the get-task-allow entitlement"
+	case c.UnsafeEntitlement:
+		return "it carries a forbidden code-signing entitlement"
+	case c.UIDSet && c.UID != uint32(os.Getuid()):
+		return "the caller belongs to another user"
 	}
 	return ""
 }

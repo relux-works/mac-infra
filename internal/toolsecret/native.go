@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const WorkerArgument = "__toolsecret_metadata_worker"
@@ -99,11 +101,16 @@ func (n Native) Apply(ctx context.Context, k string, p Plan, ui bool) error {
 // nativeDispatch is the single native entry; tests replace it to count dispatches.
 var nativeDispatch = nativeCall
 
+const maxWorkerRequestBytes = 4 << 20
+
 // Worker serves exactly one metadata request. Only the CLI calls this dispatch;
 // default tests never construct Native or perform keychain I/O.
 func Worker(in io.Reader, out io.Writer) int {
-	body, err := io.ReadAll(io.LimitReader(in, 4<<20))
-	if err != nil {
+	body, err := io.ReadAll(io.LimitReader(in, maxWorkerRequestBytes+1))
+	if err != nil || len(body) > maxWorkerRequestBytes {
+		return 1
+	}
+	if err := checkStrictRequestJSON(body); err != nil {
 		return 1
 	}
 	var req nativeRequest
@@ -156,7 +163,11 @@ func Worker(in io.Reader, out io.Writer) int {
 			return 3
 		}
 	}
-	result, err := nativeDispatch(string(body))
+	canonical, err := json.Marshal(req)
+	if err != nil {
+		return 1
+	}
+	result, err := nativeDispatch(string(canonical))
 	if err != nil {
 		return 1
 	}
@@ -165,6 +176,85 @@ func Worker(in io.Reader, out io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// checkStrictRequestJSON refuses invalid UTF-8, non-object documents, trailing
+// values, excessive nesting, duplicate keys, and uppercase/case-folded keys
+// before Go's case-insensitive encoding/json decodes the request.
+func checkStrictRequestJSON(body []byte) error {
+	if !utf8.Valid(body) {
+		return errors.New("request is not valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("request must be a JSON object")
+	}
+	if err := walkStrictJSON(dec, delim, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
+}
+
+func walkStrictJSON(dec *json.Decoder, tok json.Token, depth int) error {
+	if depth > 32 {
+		return errors.New("request JSON nesting too deep")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("non-string JSON key")
+			}
+			lower := strings.ToLower(key)
+			if lower != key {
+				return fmt.Errorf("non-lowercase JSON key %q", key)
+			}
+			if seen[lower] {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[lower] = true
+			valTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := walkStrictJSON(dec, valTok, depth+1); err != nil {
+				return err
+			}
+		}
+	case '[':
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := walkStrictJSON(dec, elemTok, depth+1); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim.String())
+	}
+	_, err := dec.Token()
+	return err
 }
 
 func containsPath(paths []string, path string) bool {

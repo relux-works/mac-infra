@@ -15,9 +15,8 @@ import (
 // must stay identical. rootDirectory is an explicit trust anchor; path is
 // resolved within it (production always uses uid 0 and "/").
 func readProtectList(path string, expectedUID uint32, rootDirectory string) ([]byte, error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return nil, fmt.Errorf("protect-list path: %w", err)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return nil, errors.New("protect-list invalid path component")
 	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	for _, part := range parts {
@@ -68,6 +67,9 @@ func readProtectList(path string, expectedUID uint32, rootDirectory string) ([]b
 	case st.Mode&0o7000 != 0:
 		return nil, errors.New("protect-list has set-uid, set-gid or sticky bit")
 	}
+	if err := requireSafeACL(fd); err != nil {
+		return nil, fmt.Errorf("protect-list has unsafe extended ACL: %w", err)
+	}
 	// Bound allocation even if a checked file grows; read only the checked fd.
 	raw, err := io.ReadAll(io.LimitReader(f, 65537))
 	if err != nil {
@@ -88,6 +90,11 @@ func checkProtectDirectory(fd int, expectedUID uint32) error {
 		return errors.New("protect-list directory not owned by root")
 	case st.Mode&0o022 != 0:
 		return errors.New("protect-list directory is group/world writable")
+	case st.Mode&0o7000 != 0:
+		return errors.New("protect-list directory has set-uid, set-gid or sticky bit")
+	}
+	if err := requireSafeACL(fd); err != nil {
+		return fmt.Errorf("protect-list directory has unsafe extended ACL: %w", err)
 	}
 	return nil
 }

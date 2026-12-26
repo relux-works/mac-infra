@@ -98,6 +98,14 @@ func (e Engine) Apply(ctx context.Context, cfg Config, beforeMutation func(Plan)
 		if failure != nil {
 			break
 		}
+		// Immediately re-verify any loosening app step before Observe runs
+		// multiple external subprocesses, shrinking the swap-back window.
+		if step.Identity != nil {
+			if err := e.reverifyAllowed(ctx, []Step{step}); err != nil {
+				failure = err
+				break
+			}
+		}
 	}
 	if failure == nil {
 		after, err := Observe(ctx, e.Runner)
@@ -151,13 +159,17 @@ func (e Engine) reverifyAllowed(ctx context.Context, steps []Step) error {
 		if step.Identity == nil {
 			continue
 		}
+		if err := requireExistingPath(step.Target); err != nil {
+			return fmt.Errorf("re-verify %s after apply: %w", step.Target, err)
+		}
 		identity, err := e.Resolver.VerifySigned(ctx, step.Target)
 		if err != nil {
 			return fmt.Errorf("re-verify %s after apply: %w", step.Target, err)
 		}
 		if identity != *step.Identity {
-			return fmt.Errorf("re-verify %s after apply: signing identity changed from %s/%s to %s/%s",
-				step.Target, step.Identity.Identifier, step.Identity.TeamID, identity.Identifier, identity.TeamID)
+			return fmt.Errorf("re-verify %s after apply: signing identity changed from %s/%s/%s to %s/%s/%s",
+				step.Target, step.Identity.Identifier, step.Identity.TeamID, step.Identity.CDHash,
+				identity.Identifier, identity.TeamID, identity.CDHash)
 		}
 	}
 	return nil

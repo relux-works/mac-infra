@@ -2,10 +2,13 @@ package firewall
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -45,6 +48,9 @@ type Plan struct {
 type AppIdentity struct {
 	Identifier string `json:"identifier,omitempty"`
 	TeamID     string `json:"team_id,omitempty"`
+	CDHash     string `json:"cdhash,omitempty"`
+	Dev        uint64 `json:"dev,omitempty"`
+	Ino        uint64 `json:"ino,omitempty"`
 }
 
 // Resolver supplies the host facts planning depends on.
@@ -195,14 +201,41 @@ func findApp(apps []App, aliases []string) int {
 	return -1
 }
 
-// requireExistingPath refuses missing paths and symlinks: socketfilterfw
-// would record whatever the link pointed to at the time of the change.
+// requireExistingPath refuses missing paths, relative/unclean paths, and
+// symlinks in ANY ancestor or leaf component: socketfilterfw would record
+// whatever a link pointed to at apply time.
 func requireExistingPath(path string) error {
-	info, err := os.Lstat(path)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return fmt.Errorf("app path %s must be a clean absolute path", path)
+	}
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	dir, err := unix.Open("/", flags|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return fmt.Errorf("app path %s: %w", path, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	defer func() { _ = unix.Close(dir) }()
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("app path %s has invalid component", path)
+		}
+		next, err := unix.Openat(dir, part, flags|unix.O_DIRECTORY, 0)
+		if err != nil {
+			var st unix.Stat_t
+			if errors.Is(err, unix.ELOOP) || (unix.Fstatat(dir, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK) {
+				return fmt.Errorf("app path %s traverses a symlink; list the canonical target path instead", path)
+			}
+			return fmt.Errorf("app path %s: %w", path, err)
+		}
+		_ = unix.Close(dir)
+		dir = next
+	}
+	leaf := parts[len(parts)-1]
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("app path %s: %w", path, err)
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
 		return fmt.Errorf("app path %s is a symlink; list the target path instead", path)
 	}
 	return nil
@@ -245,14 +278,34 @@ func (s SystemResolver) Aliases(ctx context.Context, path string) ([]string, err
 }
 
 func (s SystemResolver) VerifySigned(ctx context.Context, path string) (AppIdentity, error) {
+	if err := requireExistingPath(path); err != nil {
+		return AppIdentity{}, err
+	}
+	var before unix.Stat_t
+	if err := unix.Lstat(path, &before); err != nil {
+		return AppIdentity{}, fmt.Errorf("stat %s before signature verify: %w", path, err)
+	}
+	if before.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return AppIdentity{}, fmt.Errorf("app path %s is a symlink", path)
+	}
 	if _, err := s.Runner.Run(ctx, Codesign, "--verify", "-R=anchor apple generic", path); err != nil {
 		return AppIdentity{}, fmt.Errorf("code signature is not valid and anchored to Apple (Apple, App Store or Developer ID): %w", err)
 	}
-	out, err := s.Runner.Run(ctx, Codesign, "-d", "-v", path)
+	out, err := s.Runner.Run(ctx, Codesign, "-d", "-vvv", path)
 	if err != nil {
 		return AppIdentity{}, fmt.Errorf("read code signature identity: %w", err)
 	}
-	var identity AppIdentity
+	var after unix.Stat_t
+	if err := unix.Lstat(path, &after); err != nil {
+		return AppIdentity{}, fmt.Errorf("stat %s after signature verify: %w", path, err)
+	}
+	if after.Mode&unix.S_IFMT == unix.S_IFLNK || after.Dev != before.Dev || after.Ino != before.Ino {
+		return AppIdentity{}, fmt.Errorf("app path %s changed during signature verification", path)
+	}
+	identity := AppIdentity{
+		Dev: uint64(after.Dev),
+		Ino: uint64(after.Ino),
+	}
 	for _, line := range strings.Split(string(out), "\n") {
 		if value, ok := strings.CutPrefix(line, "Identifier="); ok {
 			identity.Identifier = strings.TrimSpace(value)
@@ -260,9 +313,15 @@ func (s SystemResolver) VerifySigned(ctx context.Context, path string) (AppIdent
 		if value, ok := strings.CutPrefix(line, "TeamIdentifier="); ok {
 			identity.TeamID = strings.TrimSpace(value)
 		}
+		if value, ok := strings.CutPrefix(line, "CDHash="); ok {
+			identity.CDHash = strings.TrimSpace(value)
+		}
 	}
 	if identity.Identifier == "" {
 		return AppIdentity{}, fmt.Errorf("code signature has no identifier")
+	}
+	if identity.CDHash == "" {
+		return AppIdentity{}, fmt.Errorf("code signature has no CDHash")
 	}
 	return identity, nil
 }

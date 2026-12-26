@@ -9,6 +9,9 @@ typedef struct {
     char certificateSHA1[41];
     unsigned int flags;
     int getTaskAllow;
+    int unsafeEntitlement;
+    unsigned int uid;
+    int uidSet;
 } KekCode;
 
 int KekInspectPeer(int fd, KekCode *out);

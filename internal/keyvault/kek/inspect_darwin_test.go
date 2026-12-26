@@ -181,8 +181,11 @@ func TestCodeInspectorPublicCertificate(t *testing.T) {
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(5 * time.Second))
 		peer, err := (CodeInspector{}).Peer(conn)
-		if err != nil || peer != file {
-			t.Fatalf("signed peer %+v %v differs from validated file %+v", peer, err, file)
+		wantPeer := file
+		wantPeer.UID = uint32(os.Getuid())
+		wantPeer.UIDSet = true
+		if err != nil || peer != wantPeer {
+			t.Fatalf("signed peer %+v %v differs from validated file %+v", peer, err, wantPeer)
 		}
 		for name, pins := range map[string][2]string{"exact": {file.Identifier, file.CertificateSHA1}, "wrong certificate": {file.Identifier, strings.Repeat("0", 40)}, "wrong identifier": {"other.identifier", file.CertificateSHA1}} {
 			req, err := kekclient.RequirementForCertificate(pins[0], pins[1])
@@ -332,8 +335,11 @@ func TestCodeInspectorReadsSignatures(t *testing.T) {
 				t.Fatalf("problem %q for %s", file.Problem(), v.name)
 			}
 			peer, err := peerOf(t, dir, path)
-			if err != nil || peer != v.want {
-				t.Fatalf("peer = %+v, %v; want %+v", peer, err, v.want)
+			wantPeer := v.want
+			wantPeer.UID = uint32(os.Getuid())
+			wantPeer.UIDSet = true
+			if err != nil || peer != wantPeer {
+				t.Fatalf("peer = %+v, %v; want %+v", peer, err, wantPeer)
 			}
 		})
 	}

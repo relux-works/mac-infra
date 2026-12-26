@@ -11,9 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/relux-works/mac-infra/internal/security/journal"
 )
@@ -83,16 +86,55 @@ func loadProtectList(path string, expectedUID uint32, rootDirectory string) (Pro
 	return p, nil
 }
 
+// normalizeHost lowercases a hostname and strips any trailing FQDN dots so
+// "matrix.relux.works." matches "matrix.relux.works".
+func normalizeHost(h string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
+}
+
+func normalizeAppForProtect(app string) string {
+	if strings.HasPrefix(app, "/") {
+		return filepath.Clean(app)
+	}
+	return app
+}
+
+func pathMatchesExact(a, b string) bool {
+	if strings.HasPrefix(a, "/") && strings.HasPrefix(b, "/") {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return a == b
+}
+
+func pathMatchesPrefix(app, prefix string) bool {
+	if app == "" {
+		return false
+	}
+	cleanApp := normalizeAppForProtect(app)
+	if strings.HasPrefix(cleanApp, "/") && strings.HasPrefix(prefix, "/") {
+		// Preserve trailing slash semantics on directory prefixes (e.g. "/opt/homebrew/Cellar/sing-box/").
+		normPrefix := filepath.Clean(prefix)
+		if strings.HasSuffix(prefix, "/") && normPrefix != "/" {
+			normPrefix += "/"
+		}
+		return strings.HasPrefix(strings.ToLower(cleanApp), strings.ToLower(normPrefix))
+	}
+	return strings.HasPrefix(cleanApp, prefix)
+}
+
 // Protects returns the reason a target is protected, or "". The target's app
-// is compared as a path and as a signing id; its host as a name.
+// is compared as a path and as a signing id; its host as a normalized name.
 func (p ProtectList) Protects(t Target) string {
-	host := strings.ToLower(t.Host)
+	host := normalizeHost(t.Host)
 	for _, e := range p.Entries {
 		switch {
-		case e.AppPath != nil && t.App == *e.AppPath,
-			e.AppPathPrefix != nil && t.App != "" && strings.HasPrefix(t.App, *e.AppPathPrefix),
+		case e.AppPath != nil && pathMatchesExact(t.App, *e.AppPath),
+			e.AppPathPrefix != nil && pathMatchesPrefix(t.App, *e.AppPathPrefix),
 			e.SigningID != nil && t.App == *e.SigningID,
-			e.HostSuffix != nil && host != "" && (host == strings.ToLower(*e.HostSuffix) || strings.HasSuffix(host, "."+strings.ToLower(*e.HostSuffix))):
+			e.HostSuffix != nil && host != "" && func() bool {
+				suffix := normalizeHost(*e.HostSuffix)
+				return suffix != "" && (host == suffix || strings.HasSuffix(host, "."+suffix))
+			}():
 			return e.Reason
 		}
 	}
@@ -177,8 +219,8 @@ func (r Request) Validate() error {
 		if r.Target.App == "" && r.Target.Host == "" {
 			return errors.New("block needs --app or --host")
 		}
-		if r.Duration <= 0 || r.Duration > MaxBlock {
-			return errors.New("block needs --for in (0, 24h]")
+		if r.Duration < time.Second || r.Duration > MaxBlock {
+			return errors.New("block needs --for in [1s, 24h]")
 		}
 	case "unblock":
 		if r.RuleID == "" {
@@ -192,6 +234,9 @@ func (r Request) Validate() error {
 	}
 	if r.Target.Port < 0 || r.Target.Port > 65535 || len(r.Target.App) > 256 || len(r.Target.Host) > 128 || len(r.FlowID) > 64 || len(r.RuleID) > 64 {
 		return errors.New("target out of bounds")
+	}
+	if strings.HasPrefix(r.Target.App, "/") && filepath.Clean(r.Target.App) != r.Target.App {
+		return errors.New("target app path must be clean")
 	}
 	return nil
 }
@@ -211,7 +256,7 @@ func (r Request) appArgs() []string {
 		args = append(args, "--port", strconv.Itoa(r.Target.Port))
 	}
 	if r.Op == "block" {
-		args = append(args, "--for", strconv.FormatFloat(r.Duration.Seconds(), 'f', 0, 64))
+		args = append(args, "--for", strconv.FormatInt(int64(r.Duration/time.Second), 10))
 	}
 	if r.RuleID != "" {
 		args = append(args, "--rule", r.RuleID)
@@ -219,14 +264,56 @@ func (r Request) appArgs() []string {
 	return args
 }
 
+func worstCaseEntrySize(e journal.Entry) int {
+	probe := e
+	probe.Seq = math.MaxUint64
+	if probe.Ref != 0 || e.Kind == "kill_result" || e.Kind == "block_result" || e.Kind == "undo" || e.Kind == "report_pending" {
+		probe.Ref = math.MaxUint64
+	}
+	maxTS := time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
+	probe.TS = maxTS
+	if probe.Expiry != nil {
+		exp := maxTS
+		probe.Expiry = &exp
+	}
+	probe.PrevHash = strings.Repeat("0", 64)
+	probe.Hash = strings.Repeat("0", 64)
+	b, err := json.Marshal(probe)
+	if err != nil {
+		return journal.MaxEntryBytes + 1
+	}
+	return len(b)
+}
+
+func fitOutcomeAction(outcome journal.Entry, action string) string {
+	outcome.Action = action
+	if worstCaseEntrySize(outcome) <= journal.MaxEntryBytes {
+		return action
+	}
+	// Shrink action on valid UTF-8 rune boundaries so the marshaled outcome
+	// is guaranteed valid UTF-8 and <= journal.MaxEntryBytes.
+	for n := len(action); n > 0; {
+		_, size := utf8.DecodeLastRuneInString(action[:n])
+		if size <= 0 {
+			size = 1
+		}
+		n -= size
+		outcome.Action = action[:n]
+		if worstCaseEntrySize(outcome) <= journal.MaxEntryBytes {
+			return outcome.Action
+		}
+	}
+	return ""
+}
+
 // Execute runs one kill, block or unblock: protect-list check, journal
 // intent (fsynced), the app call, journal result, and for applied kills and
 // blocks a report_pending entry plus the incident text. The app is never run
 // unless the intent was journaled.
 func Execute(ctx context.Context, r Request, protect ProtectList, j *journal.Journal, run Runner, now func() time.Time) Result {
-	// The extension lowercases hosts; journal them the same way so the
-	// watcher's reconciliation matches intent and action.
-	r.Target.Host = strings.ToLower(r.Target.Host)
+	// The extension lowercases hosts; normalize trailing FQDN dots too so
+	// protect-list matching and reconciliation stay consistent.
+	r.Target.Host = normalizeHost(r.Target.Host)
 	if err := r.Validate(); err != nil {
 		return Result{Error: err.Error()}
 	}
@@ -257,6 +344,31 @@ func Execute(ctx context.Context, r Request, protect ProtectList, j *journal.Jou
 		exp := now().Add(r.Duration).UTC()
 		intent.Expiry = &exp
 	}
+	// Pre-verify that worst-case intent, outcome (including block rule/undo
+	// or refusal), and report_pending entries will fit within MaxEntryBytes
+	// BEFORE writing intent or invoking the extension.
+	probeOutcome := journal.Entry{
+		TS: intent.TS, Kind: r.Op + "_result", Source: r.Reason, Actor: r.Actor,
+		Target: intent.Target, Action: "error: no answer from the extension",
+	}
+	if r.Op == "unblock" {
+		probeOutcome.Kind = "undo"
+		probeOutcome.Action = "unblocked " + r.RuleID
+	}
+	if r.Op == "block" {
+		probeOutcome.Action = "blocked rule=" + strings.Repeat("0", 64)
+		probeOutcome.Undo = "mac-firewall netfilter unblock --rule " + strings.Repeat("0", 64)
+		probeOutcome.Expiry = intent.Expiry
+	}
+	probePending := journal.Entry{
+		TS: intent.TS, Kind: "report_pending", Source: r.Reason, Actor: r.Actor,
+		Target: intent.Target, Action: "owner report pending",
+	}
+	if worstCaseEntrySize(intent) > journal.MaxEntryBytes ||
+		worstCaseEntrySize(probeOutcome) > journal.MaxEntryBytes ||
+		(r.Op != "unblock" && worstCaseEntrySize(probePending) > journal.MaxEntryBytes) {
+		return Result{Error: "journal entry would exceed size limit, nothing sent"}
+	}
 	written, err := j.Append(intent)
 	if err != nil {
 		return Result{Error: "journal write failed, nothing sent: " + err.Error()}
@@ -271,7 +383,7 @@ func Execute(ctx context.Context, r Request, protect ProtectList, j *journal.Jou
 	}
 	switch {
 	case decodeErr != nil:
-		outcome.Action = "error: no answer from the extension"
+		outcome.Action = fitOutcomeAction(outcome, "error: no answer from the extension")
 		res.Error = "no valid answer from NetFilter"
 		if runErr != nil {
 			res.Error += ": " + runErr.Error()
@@ -281,7 +393,7 @@ func Execute(ctx context.Context, r Request, protect ProtectList, j *journal.Jou
 		if resp.Error != nil {
 			why = "refused: " + *resp.Error
 		}
-		outcome.Action = truncate(why, 150)
+		outcome.Action = fitOutcomeAction(outcome, truncate(why, 150))
 		res.Error = why
 		res.Response = &resp
 	default:
@@ -289,15 +401,16 @@ func Execute(ctx context.Context, r Request, protect ProtectList, j *journal.Jou
 		res.OK = true
 		switch r.Op {
 		case "kill":
-			outcome.Action = fmt.Sprintf("killed %d", len(resp.Killed))
+			outcome.Action = fitOutcomeAction(outcome, fmt.Sprintf("killed %d", len(resp.Killed)))
 		case "block":
 			if resp.Rule != nil {
-				outcome.Action = "blocked rule=" + resp.Rule.ID
-				outcome.Undo = "mac-firewall netfilter unblock --rule " + resp.Rule.ID
+				ruleID := truncate(resp.Rule.ID, 64)
+				outcome.Undo = "mac-firewall netfilter unblock --rule " + ruleID
 				outcome.Expiry = intent.Expiry
+				outcome.Action = fitOutcomeAction(outcome, "blocked rule="+ruleID)
 			}
 		case "unblock":
-			outcome.Action = "unblocked " + r.RuleID
+			outcome.Action = fitOutcomeAction(outcome, "unblocked "+r.RuleID)
 		}
 	}
 	result, err := j.Append(outcome)
@@ -347,7 +460,11 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	out := s[:n]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out
 }
 
 // incident is the owner post (Russian, plain): what, which app, where, why,

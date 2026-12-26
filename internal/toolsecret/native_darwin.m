@@ -569,12 +569,16 @@ static OSStatus applyPlan(SecKeychainItemRef item, NSDictionary *plan, BOOL allo
 char *ts_metadata_call(const char *request) {
     @autoreleasepool {
         OSStatus s=SecKeychainSetUserInteractionAllowed(false);
-        NSDictionary *r=[NSJSONSerialization JSONObjectWithData:[[NSString stringWithUTF8String:request] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+        NSString *reqStr=request ? [NSString stringWithUTF8String:request] : nil;
+        NSData *reqData=reqStr ? [reqStr dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        id parsed=reqData ? [NSJSONSerialization JSONObjectWithData:reqData options:0 error:NULL] : nil;
+        NSDictionary *r=[parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : nil;
         NSDictionary *response=nil;
         copyRequirement=(CopyRequirement)dlsym(RTLD_DEFAULT,"SecTrustedApplicationCopyRequirement");
         createRequirement=(CreateRequirement)dlsym(RTLD_DEFAULT,"SecTrustedApplicationCreateFromRequirement");
         if (!copyRequirement || !createRequirement) response=failure(-4,@"required Security.framework SPI unavailable; no current-binary fallback");
         else if (s) response=failure(s,@"cannot disable keychain UI");
+        else if (!r) response=failure(errSecParam,@"invalid metadata request JSON");
         else if ([r[@"operation"] isEqual:@"startup"]) response=@{ @"status":@0 };
         else if ([r[@"operation"] isEqual:@"owner"]) {
             NSDictionary *o=ownerInfo(r[@"path"],&s);

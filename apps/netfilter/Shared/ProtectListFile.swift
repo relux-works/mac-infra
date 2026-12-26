@@ -11,7 +11,9 @@ extension ProtectList {
     // and must stay identical. The explicit root is a trust anchor; path is
     // resolved within it. Production always passes uid 0 and "/".
     static func load(path: String, expectedOwnerUID: uid_t, rootDirectory: String) throws -> ProtectList {
-        let path = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard path.hasPrefix("/"), path != "/", !path.hasSuffix("/") else {
+            throw ProtectListFileError("protect-list invalid path component")
+        }
         let parts = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
             throw ProtectListFileError("protect-list invalid path component")
@@ -39,6 +41,7 @@ extension ProtectList {
         guard st.st_uid == expectedOwnerUID else { throw ProtectListFileError("protect-list not owned by root") }
         guard st.st_mode & 0o022 == 0 else { throw ProtectListFileError("protect-list is group/world writable") }
         guard st.st_mode & 0o7000 == 0 else { throw ProtectListFileError("protect-list has set-uid, set-gid or sticky bit") }
+        try checkSafeACL(fd, subject: "protect-list")
         // Bound allocation even if a checked file grows; read only the checked fd.
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
@@ -60,6 +63,47 @@ extension ProtectList {
         guard st.st_mode & S_IFMT == S_IFDIR else { throw ProtectListFileError("protect-list path component is not a directory") }
         guard st.st_uid == expectedOwnerUID else { throw ProtectListFileError("protect-list directory not owned by root") }
         guard st.st_mode & 0o022 == 0 else { throw ProtectListFileError("protect-list directory is group/world writable") }
+        guard st.st_mode & 0o7000 == 0 else { throw ProtectListFileError("protect-list directory has set-uid, set-gid or sticky bit") }
+        try checkSafeACL(fd, subject: "protect-list directory")
+    }
+
+    private static func checkSafeACL(_ fd: Int32, subject: String) throws {
+        guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
+            if errno == ENOENT { return }
+            throw ProtectListFileError("\(subject) has unsafe extended ACL: errno \(errno)")
+        }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        let readPerms: UInt64 =
+            UInt64(ACL_READ_DATA.rawValue) |
+            UInt64(ACL_EXECUTE.rawValue) |
+            UInt64(ACL_READ_ATTRIBUTES.rawValue) |
+            UInt64(ACL_READ_EXTATTRIBUTES.rawValue) |
+            UInt64(ACL_READ_SECURITY.rawValue) |
+            UInt64(ACL_SYNCHRONIZE.rawValue)
+        var entryID = Int32(ACL_FIRST_ENTRY.rawValue)
+        for _ in 0..<1024 {
+            var entry: acl_entry_t?
+            if acl_get_entry(acl, entryID, &entry) != 0 {
+                if errno == EINVAL { return }
+                throw ProtectListFileError("\(subject) has unsafe extended ACL: errno \(errno)")
+            }
+            entryID = Int32(ACL_NEXT_ENTRY.rawValue)
+            guard let entry else {
+                throw ProtectListFileError("\(subject) has unsafe extended ACL")
+            }
+            var tag = acl_tag_t(0)
+            var permMask: acl_permset_mask_t = 0
+            if acl_get_tag_type(entry, &tag) != 0 || acl_get_permset_mask_np(entry, &permMask) != 0 {
+                throw ProtectListFileError("\(subject) has unsafe extended ACL: errno \(errno)")
+            }
+            if tag != ACL_EXTENDED_ALLOW && tag != ACL_EXTENDED_DENY {
+                throw ProtectListFileError("\(subject) has unsafe extended ACL")
+            }
+            if tag == ACL_EXTENDED_ALLOW && (permMask & ~readPerms) != 0 {
+                throw ProtectListFileError("\(subject) has unsafe extended ACL")
+            }
+        }
+        throw ProtectListFileError("\(subject) has unsafe extended ACL: too many entries")
     }
 
     private static func openError(dir: Int32, name: String, code: Int32, directory: Bool) -> ProtectListFileError {

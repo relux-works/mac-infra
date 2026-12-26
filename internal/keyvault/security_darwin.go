@@ -84,20 +84,30 @@ func cBool(v bool) C.int {
 	return 0
 }
 
-// parseListRecords decodes label US tag US pointStatus US point RS records.
-// A key whose public point could not be read is still listed with an empty
-// SPKI so the caller reports the fingerprint as unknown instead of hiding it.
+// parseListRecords decodes hex(label) US hex(tag) US pointStatus US hex(point) RS records.
+// Hex encoding guarantees raw keychain label/tag bytes cannot collide with
+// record/field separators or forge additional items. A key whose public point
+// could not be read is still listed with an empty SPKI so the caller reports
+// the fingerprint as unknown instead of hiding it.
 func parseListRecords(raw []byte) ([]Item, error) {
 	var keys []Item
 	for _, record := range bytes.Split(raw, []byte{C.MacKeyVaultRecordSeparator}) {
 		if len(record) == 0 {
 			continue
 		}
-		fields := bytes.SplitN(record, []byte{C.MacKeyVaultFieldSeparator}, 4)
+		fields := bytes.Split(record, []byte{C.MacKeyVaultFieldSeparator})
 		if len(fields) != 4 {
 			return nil, fmt.Errorf("list: malformed bridge record")
 		}
-		key := Item{Label: string(fields[0]), Tag: append([]byte(nil), fields[1]...)}
+		labelBytes, err := hex.DecodeString(string(fields[0]))
+		if err != nil {
+			return nil, fmt.Errorf("list: malformed label hex")
+		}
+		tagBytes, err := hex.DecodeString(string(fields[1]))
+		if err != nil {
+			return nil, fmt.Errorf("list %s: malformed tag hex", string(labelBytes))
+		}
+		key := Item{Label: string(labelBytes), Tag: tagBytes}
 		if pointStatus, err := strconv.Atoi(string(fields[2])); err == nil && pointStatus == 0 {
 			point, err := hex.DecodeString(string(fields[3]))
 			if err != nil {
@@ -243,27 +253,42 @@ func (s *SecurityStore) DescribeACL(label string) ([]ACLEntry, error) {
 		return nil, &StatusError{Op: "describe-acl", Status: status}
 	}
 	defer C.free(unsafe.Pointer(out))
-	return parseACLRecords(C.GoBytes(unsafe.Pointer(out), C.int(outLen))), nil
+	return parseACLRecords(C.GoBytes(unsafe.Pointer(out), C.int(outLen)))
 }
 
-func parseACLRecords(raw []byte) []ACLEntry {
+func parseACLRecords(raw []byte) ([]ACLEntry, error) {
 	var entries []ACLEntry
 	for _, record := range bytes.Split(raw, []byte{C.MacKeyVaultRecordSeparator}) {
 		if len(record) == 0 {
 			continue
 		}
-		auths, apps, _ := bytes.Cut(record, []byte{'|'})
+		auths, apps, ok := bytes.Cut(record, []byte{'|'})
+		if !ok {
+			return nil, fmt.Errorf("describe-acl: malformed bridge record")
+		}
 		entry := ACLEntry{}
 		if len(auths) > 0 {
-			entry.Authorizations = strings.Split(string(auths), ",")
+			for _, part := range strings.Split(string(auths), ",") {
+				decoded, err := hex.DecodeString(part)
+				if err != nil {
+					return nil, fmt.Errorf("describe-acl: malformed authorization hex")
+				}
+				entry.Authorizations = append(entry.Authorizations, string(decoded))
+			}
 		}
 		switch {
 		case string(apps) == "*":
 			entry.AnyApplication = true
 		case len(apps) > 0:
-			entry.Applications = strings.Split(string(apps), ";")
+			for _, part := range strings.Split(string(apps), ";") {
+				decoded, err := hex.DecodeString(part)
+				if err != nil {
+					return nil, fmt.Errorf("describe-acl: malformed application hex")
+				}
+				entry.Applications = append(entry.Applications, string(decoded))
+			}
 		}
 		entries = append(entries, entry)
 	}
-	return entries
+	return entries, nil
 }

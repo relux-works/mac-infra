@@ -1,7 +1,13 @@
 package firewallwatch
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/relux-works/mac-infra/internal/security/journal"
 	"github.com/relux-works/mac-infra/internal/security/netfilterctl"
@@ -11,9 +17,72 @@ import (
 // intent may be: the CLI writes the intent, then waits for the app.
 // reconcileSlack covers the extension's whole-second timestamps.
 const (
-	reconcileWindow = 2 * time.Minute
-	reconcileSlack  = 2 * time.Second
+	reconcileWindow         = 2 * time.Minute
+	reconcileSlack          = 2 * time.Second
+	reconcileMaxTargetBytes = 256
+	reconcileMaxActorBytes  = 64
 )
+
+func boundReconcileField(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	suffix := "...#" + hex.EncodeToString(sum[:6])
+	if max <= len(suffix) {
+		return suffix
+	}
+	keep := max - len(suffix)
+	prefix := s[:keep]
+	for len(prefix) > 0 && !utf8.ValidString(prefix) {
+		prefix = prefix[:len(prefix)-1]
+	}
+	return prefix + suffix
+}
+
+func worstCaseReconcileBytes(e journal.Entry) int {
+	probe := e
+	probe.Seq = math.MaxUint64
+	probe.TS = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
+	probe.PrevHash = strings.Repeat("0", 64)
+	probe.Hash = strings.Repeat("0", 64)
+	b, err := json.Marshal(probe)
+	if err != nil {
+		return journal.MaxEntryBytes + 1
+	}
+	return len(b)
+}
+
+func fitReconcileEntry(now time.Time, op, actor, target string) journal.Entry {
+	actorCap := reconcileMaxActorBytes
+	targetCap := reconcileMaxTargetBytes
+	for {
+		boundedActor := boundReconcileField(actor, actorCap)
+		boundedTarget := boundReconcileField(target, targetCap)
+		e := journal.Entry{
+			TS:     now.UTC(),
+			Kind:   "reconcile_mismatch",
+			Source: "netfilter action log",
+			Actor:  "mac-firewall watch",
+			Target: boundedTarget,
+			Action: "applied " + op + " by " + boundedActor + " without a journaled intent",
+		}
+		if worstCaseReconcileBytes(e) <= journal.MaxEntryBytes {
+			return e
+		}
+		// Progressively shrink target first, then actor, on UTF-8 boundaries
+		// while preserving the deterministic "...#<12-hex-sha256>" suffix.
+		if targetCap > 16 {
+			targetCap = max(16, targetCap/2)
+			continue
+		}
+		if actorCap > 16 {
+			actorCap = max(16, actorCap/2)
+			continue
+		}
+		return e
+	}
+}
 
 // ReconcileAction checks an applied extension action against the journal.
 // Kill, block and unblock actions that the extension applied must follow a
@@ -52,6 +121,6 @@ func ReconcileAction(j *journal.Journal, a NetfilterAction, now time.Time) (alar
 			return false, nil
 		}
 	}
-	_, err = j.Append(journal.Entry{TS: now.UTC(), Kind: "reconcile_mismatch", Source: "netfilter action log", Actor: "mac-firewall watch", Target: target, Action: "applied " + a.Op + " by " + a.Actor + " without a journaled intent"})
+	_, err = j.Append(fitReconcileEntry(now, a.Op, a.Actor, target))
 	return err == nil, err
 }

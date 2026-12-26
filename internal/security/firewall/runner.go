@@ -115,7 +115,7 @@ func allowedArgv(path string, args []string) bool {
 		if len(args) == 3 && args[0] == "--verify" && args[1] == "-R=anchor apple generic" {
 			return validateAppPath(args[2]) == nil
 		}
-		return len(args) == 3 && args[0] == "-d" && args[1] == "-v" && validateAppPath(args[2]) == nil
+		return len(args) == 3 && args[0] == "-d" && (args[1] == "-v" || args[1] == "-vvv") && validateAppPath(args[2]) == nil
 	case Plutil:
 		return len(args) == 6 && strings.Join(args[:5], " ") == "-extract CFBundleIdentifier raw -o -" &&
 			validateAppPath(args[5]) == nil && strings.HasSuffix(args[5], filepath.Join(".app", "Contents", "Info.plist"))

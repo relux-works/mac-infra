@@ -76,9 +76,9 @@ func TestSplitBuckets(t *testing.T) {
 		ev(-48, "nettop", "Safari", "observed", "internet-raw-ip", "decide", "policy_raw_ip"),
 		ev(-47, "nettop", "Safari", "observed", "internet-raw-ip", "digest", "policy_raw_ip"), // not decide: none
 		ev(-46, "alf", "a3", "unknown", "unknown", "decide", "hard_non_allow"),
-		ev(-45, "alf", "a4", "allow", "unknown", "decide", knnMap),
-		ev(-44, "nettop", "/usr/bin/ssh", "observed", "loopback", "decide", knnStruct),
-		ev(-43, "nettop", "limactl", "observed", "loopback", "decide", knnMap),
+		Event{TS: now.Add(-45 * time.Minute), Source: "alf", App: "/Applications/Test.app", Signer: "Apple", Verdict: "allow", RemoteClass: "unknown", Label: "decide", Reason: knnMap},
+		Event{TS: now.Add(-44 * time.Minute), Source: "nettop", App: "/usr/bin/ssh", Path: "/usr/bin/ssh", Signer: "Apple", Verdict: "observed", RemoteClass: "loopback", Bucket: "127.0.0.0/24", Label: "decide", Reason: knnStruct},
+		Event{TS: now.Add(-43 * time.Minute), Source: "nettop", App: "limactl", Path: "/opt/homebrew/bin/limactl", Signer: "ad-hoc", Verdict: "observed", RemoteClass: "loopback", Bucket: "127.0.0.0/24", Label: "decide", Reason: knnMap},
 		ev(-42, "nettop", "curl", "observed", "loopback", "decide", knnMap),               // not ssh/limactl: review
 		ev(-41, "nettop", "ssh", "observed", "internet", "decide", knnMap),                // not loopback: review
 		ev(-40, "nettop", "ssh", "observed", "loopback", "decide", "policy_unusual_port"), // not knn: review
@@ -269,30 +269,30 @@ func TestSplitLocalAndLinkLocalSignedKNN(t *testing.T) {
 		mk(-43, "nettop", "language_server", googleSigner, "observed", "loopback", "", "", "decide", knn),
 
 		// Negative cases for usbmuxd: MUST stay in needs_review (8)
-		mk(-40, "nettop", "usbmuxd", "Apple", "observed", "lan", "192.168.1.0/24", usbmuxLibApple, "decide", knn),      // RFC1918 LAN, not fe80::/64
-		mk(-39, "nettop", "usbmuxd", "Apple", "observed", "internet", "1.1.1.0/24", usbmuxLibApple, "decide", knn),      // internet
-		mk(-38, "nettop", "usbmuxd", "Apple", "observed", "lan", "", usbmuxLibApple, "decide", knn),                     // missing fe80::/64 bucket
-		mk(-37, "nettop", "usbmuxd", "unsigned", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),         // unsigned
-		mk(-36, "nettop", "usbmuxd", "unknown", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),          // unknown signer
-		mk(-35, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", "/tmp/usbmuxd", "decide", knn),            // untrusted path
+		mk(-40, "nettop", "usbmuxd", "Apple", "observed", "lan", "192.168.1.0/24", usbmuxLibApple, "decide", knn),              // RFC1918 LAN, not fe80::/64
+		mk(-39, "nettop", "usbmuxd", "Apple", "observed", "internet", "1.1.1.0/24", usbmuxLibApple, "decide", knn),             // internet
+		mk(-38, "nettop", "usbmuxd", "Apple", "observed", "lan", "", usbmuxLibApple, "decide", knn),                            // missing fe80::/64 bucket
+		mk(-37, "nettop", "usbmuxd", "unsigned", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),                // unsigned
+		mk(-36, "nettop", "usbmuxd", "unknown", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),                 // unknown signer
+		mk(-35, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", "/tmp/usbmuxd", "decide", knn),                   // untrusted path
 		mk(-34, "nettop", "usbmuxd", "Apple", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", "policy_unusual_port"), // non-kNN policy
-		mk(-33, SourceNetfilter, "usbmuxd", "Apple", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),     // netfilter source
+		mk(-33, SourceNetfilter, "usbmuxd", "Apple", "observed", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),            // netfilter source
 
 		// Negative cases for com.adguard.mac: MUST stay in needs_review (6)
-		mk(-30, "nettop", "com.adguard.mac", adguardSigner, "observed", "internet", "104.18.20.0/24", adguardSysExt, "decide", knn),         // external internet
-		mk(-29, "nettop", "com.adguard.mac", adguardSigner, "observed", "lan", "192.168.1.0/24", adguardSysExt, "decide", knn),              // non-loopback LAN
-		mk(-28, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "10.0.0.0/24", adguardSysExt, "decide", knn),            // non-loopback bucket
-		mk(-27, "nettop", "com.adguard.mac", "Developer ID: Impostor (ZZZZZZZZZZ)", "observed", "loopback", "127.0.0.0/24", adguardSysExt, "decide", knn), // wrong team
+		mk(-30, "nettop", "com.adguard.mac", adguardSigner, "observed", "internet", "104.18.20.0/24", adguardSysExt, "decide", knn),                                         // external internet
+		mk(-29, "nettop", "com.adguard.mac", adguardSigner, "observed", "lan", "192.168.1.0/24", adguardSysExt, "decide", knn),                                              // non-loopback LAN
+		mk(-28, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "10.0.0.0/24", adguardSysExt, "decide", knn),                                            // non-loopback bucket
+		mk(-27, "nettop", "com.adguard.mac", "Developer ID: Impostor (ZZZZZZZZZZ)", "observed", "loopback", "127.0.0.0/24", adguardSysExt, "decide", knn),                   // wrong team
 		mk(-26, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "127.0.0.0/24", "/Library/SystemExtensions/../../tmp/com.adguard.mac.x", "decide", knn), // path traversal
-		mk(-25, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "127.0.0.0/24", adguardSysExt, "decide", "policy_upload_spike"), // non-kNN
+		mk(-25, "nettop", "com.adguard.mac", adguardSigner, "observed", "loopback", "127.0.0.0/24", adguardSysExt, "decide", "policy_upload_spike"),                         // non-kNN
 
 		// Negative cases for language_server & unlisted binary: MUST stay in needs_review (6)
-		mk(-20, "nettop", "language_server", googleSigner, "observed", "internet", "142.250.1.0/24", langServerPath, "decide", knn),                     // external internet
-		mk(-19, "nettop", "language_server", googleSigner, "observed", "tailnet", "100.64.0.0/24", langServerPath, "decide", knn),                       // tailnet
-		mk(-18, "nettop", "language_server", "ad-hoc", "observed", "loopback", "127.0.0.0/24", langServerPath, "decide", knn),                           // ad-hoc signer
+		mk(-20, "nettop", "language_server", googleSigner, "observed", "internet", "142.250.1.0/24", langServerPath, "decide", knn),                                        // external internet
+		mk(-19, "nettop", "language_server", googleSigner, "observed", "tailnet", "100.64.0.0/24", langServerPath, "decide", knn),                                          // tailnet
+		mk(-18, "nettop", "language_server", "ad-hoc", "observed", "loopback", "127.0.0.0/24", langServerPath, "decide", knn),                                              // ad-hoc signer
 		mk(-17, "nettop", "language_server", googleSigner, "observed", "loopback", "127.0.0.0/24", "/Applications/Antigravity.app/../Evil/language_server", "decide", knn), // traversal
-		mk(-16, "nettop", "language_server", googleSigner, "observed", "loopback", "127.0.0.0/24", langServerPath, "decide", "classifier_unavailable"),  // unavailable classifier
-		mk(-15, "nettop", "curl", "Apple", "observed", "loopback", "127.0.0.0/24", "/usr/bin/curl", "decide", knn),                                      // unlisted app
+		mk(-16, "nettop", "language_server", googleSigner, "observed", "loopback", "127.0.0.0/24", langServerPath, "decide", "classifier_unavailable"),                     // unavailable classifier
+		mk(-15, "nettop", "curl", "Apple", "observed", "loopback", "127.0.0.0/24", "/usr/bin/curl", "decide", knn),                                                         // unlisted app
 
 		// Real deny MUST always win over known_fp (1)
 		mk(-10, "alf", "usbmuxd", "Apple", "deny", "lan", "fe80::/64", usbmuxLibApple, "decide", knn),
